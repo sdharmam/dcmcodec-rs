@@ -1,4 +1,4 @@
-// Times DCMTK's RLE decoder the same way `dcmcodec bench` is timed:
+// Times DCMTK's RLE and JPEG (libijg-based) decoders the same way `dcmcodec bench` is timed:
 // the file is loaded into memory once; each iteration decodes a fresh copy
 // of the dataset (copying is not timed). Prints the median.
 //
@@ -6,6 +6,7 @@
 #include "dcmtk/config/osconfig.h"
 #include "dcmtk/dcmdata/dctk.h"
 #include "dcmtk/dcmdata/dcrledrg.h"
+#include "dcmtk/dcmjpeg/djdecode.h"
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -14,6 +15,7 @@
 int main(int argc, char **argv) {
     if (argc < 3) { std::fprintf(stderr, "usage: dcmtk_bench file iters [out.raw]\n"); return 2; }
     DcmRLEDecoderRegistration::registerCodecs();
+    DJDecoderRegistration::registerCodecs();
     DcmFileFormat original;
     if (original.loadFile(argv[1]).bad()) { std::fprintf(stderr, "cannot load\n"); return 1; }
     original.loadAllDataIntoMemory();
@@ -41,5 +43,6 @@ int main(int argc, char **argv) {
     std::sort(times.begin(), times.end());
     std::printf("median_ms=%.4f\n", times[times.size() / 2]);
     DcmRLEDecoderRegistration::cleanup();
+    DJDecoderRegistration::cleanup();
     return 0;
 }

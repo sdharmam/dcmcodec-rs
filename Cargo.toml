@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/dcmcodec-core", "crates/dcmcodec-rle", "crates/dcmcodec-cli"]
+members = ["crates/dcmcodec-core", "crates/dcmcodec-rle", "crates/dcmcodec-jpegll", "crates/dcmcodec-cli", "crates/dcmcodec-bench"]
 
 [workspace.package]
 version = "0.1.0"
@@ -11,6 +11,7 @@ rust-version = "1.81"
 [workspace.dependencies]
 dcmcodec-core = { path = "crates/dcmcodec-core" }
 dcmcodec-rle = { path = "crates/dcmcodec-rle" }
+dcmcodec-jpegll = { path = "crates/dcmcodec-jpegll" }
 
 [profile.release]
 codegen-units = 1

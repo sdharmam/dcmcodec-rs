@@ -1,0 +1,10 @@
+[package]
+name = "dcmcodec-jpegll"
+description = "Memory-safe DICOM JPEG Lossless (Process 14) decoder and encoder"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+dcmcodec-core.workspace = true

@@ -1,4 +1,7 @@
-//! `dcmcodec`: decode RLE Lossless DICOM files with the memory-safe codec.
+//! `dcmcodec`: decode compressed DICOM files with memory-safe codecs.
+//!
+//! Supported transfer syntaxes: RLE Lossless, and JPEG Lossless Process 14
+//! (any predictor, and selection value 1).
 //!
 //! ```text
 //! dcmcodec info   <file.dcm>
@@ -11,12 +14,11 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
-use dcmcodec_core::{FrameInfo, PlanarConfiguration};
-use dcmcodec_rle::{decode_frame_into, DecodeOptions, TRANSFER_SYNTAX_UID};
+use dcmcodec_core::{FrameInfo, Limits, PlanarConfiguration};
 use dicom_dictionary_std::tags;
 use dicom_object::{open_file, DefaultDicomObject};
 
-type Result<T> = std::result::Result<T, Box<dyn Error>>;
+type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
 const USAGE: &str = "\
 usage:
@@ -24,10 +26,19 @@ usage:
   dcmcodec decode <file.dcm> -o <out.raw> [--planar] [--strict]
   dcmcodec bench  <file.dcm> [--iterations N] [--threads N]
 
+Supports RLE Lossless and JPEG Lossless (Process 14) files.
+
 decode writes every frame, back to back, as raw little-endian samples
 (interleaved unless --planar is given). bench times decoding only (the file
 is read once up front) and reports the median of all iterations; --threads
 decodes frames in parallel.";
+
+/// Options shared by every codec.
+#[derive(Debug, Clone, Copy, Default)]
+struct Options {
+    layout: PlanarConfiguration,
+    strict: bool,
+}
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -44,7 +55,7 @@ fn run(args: &[String]) -> Result<()> {
     let (command, rest) = args.split_first().ok_or(USAGE)?;
     let mut file = None;
     let mut output = None;
-    let mut options = DecodeOptions::default();
+    let mut options = Options::default();
     let mut iterations = 200usize;
     let mut threads = 1usize;
 
@@ -73,20 +84,78 @@ fn run(args: &[String]) -> Result<()> {
     }
 }
 
-/// The parts of a DICOM file the codec needs.
-struct RleImage {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Codec {
+    Rle,
+    JpegLossless,
+}
+
+impl Codec {
+    fn from_uid(uid: &str) -> Option<Self> {
+        match uid {
+            dcmcodec_rle::TRANSFER_SYNTAX_UID => Some(Codec::Rle),
+            dcmcodec_jpegll::TRANSFER_SYNTAX_UID | dcmcodec_jpegll::TRANSFER_SYNTAX_UID_SV1 => {
+                Some(Codec::JpegLossless)
+            }
+            _ => None,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Codec::Rle => "RLE Lossless",
+            Codec::JpegLossless => "JPEG Lossless (Process 14)",
+        }
+    }
+
+    fn decode_into(
+        self,
+        input: &[u8],
+        info: &FrameInfo,
+        options: &Options,
+        out: &mut [u8],
+    ) -> Result<()> {
+        match self {
+            Codec::Rle => {
+                let o = dcmcodec_rle::DecodeOptions {
+                    layout: options.layout,
+                    strict: options.strict,
+                    limits: Limits::default(),
+                };
+                dcmcodec_rle::decode_frame_into(input, info, &o, out)?
+            }
+            Codec::JpegLossless => {
+                let o = dcmcodec_jpegll::DecodeOptions {
+                    layout: options.layout,
+                    strict: options.strict,
+                    limits: Limits::default(),
+                };
+                dcmcodec_jpegll::decode_frame_into(input, info, &o, out)?
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The parts of a DICOM file the codecs need.
+struct Image {
+    codec: Codec,
+    uid: String,
     frame: FrameInfo,
+    /// One compressed stream per frame.
     frames: Vec<Vec<u8>>,
 }
 
-fn load(path: &Path) -> Result<RleImage> {
+fn load(path: &Path) -> Result<Image> {
     let obj = open_file(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    let ts = obj.meta().transfer_syntax().trim_end_matches(['\0', ' ']);
-    if ts != TRANSFER_SYNTAX_UID {
-        return Err(
-            format!("transfer syntax is {ts}, not RLE Lossless ({TRANSFER_SYNTAX_UID})").into(),
-        );
-    }
+    let uid = obj
+        .meta()
+        .transfer_syntax()
+        .trim_end_matches(['\0', ' '])
+        .to_string();
+    let codec = Codec::from_uid(&uid).ok_or_else(|| {
+        format!("transfer syntax {uid} is not supported (RLE Lossless or JPEG Lossless only)")
+    })?;
 
     let frame = FrameInfo {
         rows: int(&obj, tags::ROWS)?,
@@ -99,23 +168,77 @@ fn load(path: &Path) -> Result<RleImage> {
         None => 1,
     };
 
-    let fragments = obj
-        .element(tags::PIXEL_DATA)?
-        .value()
-        .fragments()
-        .ok_or("Pixel Data is not encapsulated")?;
-    // PS3.5 Annex G: each RLE frame is exactly one fragment.
-    if fragments.len() != number_of_frames {
+    let value = obj.element(tags::PIXEL_DATA)?.value();
+    let fragments = value.fragments().ok_or("Pixel Data is not encapsulated")?;
+    let offsets = value.offset_table().unwrap_or(&[]);
+    let frames = split_frames(codec, fragments, offsets, number_of_frames)?;
+    Ok(Image {
+        codec,
+        uid,
+        frame,
+        frames,
+    })
+}
+
+/// Groups encapsulated fragments into one byte stream per frame
+/// (PS3.5 A.4). RLE always uses one fragment per frame; JPEG frames may
+/// span several fragments.
+fn split_frames(
+    codec: Codec,
+    fragments: &[Vec<u8>],
+    offsets: &[u32],
+    frames: usize,
+) -> Result<Vec<Vec<u8>>> {
+    if fragments.len() == frames {
+        return Ok(fragments.to_vec());
+    }
+    if codec == Codec::Rle {
         return Err(format!(
-            "file has {number_of_frames} frame(s) but {} fragment(s); RLE needs one fragment per frame",
+            "file has {frames} frame(s) but {} fragment(s); RLE needs one fragment per frame",
             fragments.len()
         )
         .into());
     }
-    Ok(RleImage {
-        frame,
-        frames: fragments.to_vec(),
-    })
+    if frames == 1 {
+        return Ok(vec![fragments.concat()]);
+    }
+    let mut grouped: Vec<Vec<u8>> = Vec::with_capacity(frames);
+    if offsets.len() == frames {
+        // Basic Offset Table: byte offsets of each frame's first fragment,
+        // counting the 8-byte item header of every fragment.
+        let mut position = 0u64;
+        let mut frame = 0usize;
+        for fragment in fragments {
+            while frame < frames && offsets[frame] as u64 == position {
+                grouped.push(Vec::new());
+                frame += 1;
+            }
+            grouped
+                .last_mut()
+                .ok_or("offset table does not start at 0")?
+                .extend_from_slice(fragment);
+            position += 8 + fragment.len() as u64;
+        }
+    } else {
+        // No usable offset table: each frame starts with a JPEG SOI marker.
+        for fragment in fragments {
+            if fragment.starts_with(&[0xFF, 0xD8]) || grouped.is_empty() {
+                grouped.push(Vec::new());
+            }
+            grouped
+                .last_mut()
+                .unwrap_or_else(|| unreachable!())
+                .extend_from_slice(fragment);
+        }
+    }
+    if grouped.len() != frames {
+        return Err(format!(
+            "could not split {} fragment(s) into {frames} frame(s)",
+            fragments.len()
+        )
+        .into());
+    }
+    Ok(grouped)
 }
 
 fn int(obj: &DefaultDicomObject, tag: dicom_core::Tag) -> Result<u16> {
@@ -128,7 +251,7 @@ fn info(path: &Path) -> Result<()> {
     let compressed: usize = image.frames.iter().map(Vec::len).sum();
     let decoded = f.frame_size()? * image.frames.len();
     println!("file:              {}", path.display());
-    println!("transfer syntax:   RLE Lossless ({TRANSFER_SYNTAX_UID})");
+    println!("transfer syntax:   {} ({})", image.codec.name(), image.uid);
     println!(
         "size:              {} x {} x {} frame(s)",
         f.columns,
@@ -137,6 +260,12 @@ fn info(path: &Path) -> Result<()> {
     );
     println!("samples per pixel: {}", f.samples_per_pixel);
     println!("bits allocated:    {}", f.bits_allocated);
+    if image.codec == Codec::JpegLossless {
+        if let Some(first) = image.frames.first() {
+            let h = dcmcodec_jpegll::read_header(first)?;
+            println!("jpeg precision:    {} bits", h.precision);
+        }
+    }
     println!("compressed:        {compressed} bytes");
     println!(
         "decoded:           {decoded} bytes ({:.2}:1)",
@@ -145,21 +274,23 @@ fn info(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn decode_all(image: &RleImage, options: &DecodeOptions, out: &mut [u8]) -> Result<()> {
+fn decode_all(image: &Image, options: &Options, out: &mut [u8]) -> Result<()> {
     let size = image.frame.frame_size()?;
-    for (index, (fragment, dst)) in image
+    for (index, (stream, dst)) in image
         .frames
         .iter()
         .zip(out.chunks_exact_mut(size))
         .enumerate()
     {
-        decode_frame_into(fragment, &image.frame, options, dst)
+        image
+            .codec
+            .decode_into(stream, &image.frame, options, dst)
             .map_err(|e| format!("frame {index}: {e}"))?;
     }
     Ok(())
 }
 
-fn decode(path: &Path, output: &Path, options: &DecodeOptions) -> Result<()> {
+fn decode(path: &Path, output: &Path, options: &Options) -> Result<()> {
     let image = load(path)?;
     let mut out = vec![0u8; image.frame.frame_size()? * image.frames.len()];
     decode_all(&image, options, &mut out)?;
@@ -173,7 +304,7 @@ fn decode(path: &Path, output: &Path, options: &DecodeOptions) -> Result<()> {
     Ok(())
 }
 
-fn bench(path: &Path, iterations: usize, threads: usize, options: &DecodeOptions) -> Result<()> {
+fn bench(path: &Path, iterations: usize, threads: usize, options: &Options) -> Result<()> {
     let image = load(path)?;
     let frame_size = image.frame.frame_size()?;
     let mut out = vec![0u8; frame_size * image.frames.len()];
@@ -205,12 +336,7 @@ fn bench(path: &Path, iterations: usize, threads: usize, options: &DecodeOptions
 
 /// Decodes frames on `threads` OS threads. Each thread owns a disjoint slice
 /// of the output, so the compiler guarantees there are no data races.
-fn decode_parallel(
-    image: &RleImage,
-    options: &DecodeOptions,
-    out: &mut [u8],
-    threads: usize,
-) -> Result<()> {
+fn decode_parallel(image: &Image, options: &Options, out: &mut [u8], threads: usize) -> Result<()> {
     let size = image.frame.frame_size()?;
     let per_thread = image.frames.len().div_ceil(threads).max(1);
     std::thread::scope(|scope| {
@@ -218,12 +344,14 @@ fn decode_parallel(
             .frames
             .chunks(per_thread)
             .zip(out.chunks_mut(per_thread * size))
-            .map(|(fragments, dst)| {
-                scope.spawn(move || {
-                    for (fragment, frame_out) in fragments.iter().zip(dst.chunks_exact_mut(size)) {
-                        decode_frame_into(fragment, &image.frame, options, frame_out)?;
+            .map(|(streams, dst)| {
+                scope.spawn(move || -> Result<()> {
+                    for (stream, frame_out) in streams.iter().zip(dst.chunks_exact_mut(size)) {
+                        image
+                            .codec
+                            .decode_into(stream, &image.frame, options, frame_out)?;
                     }
-                    Ok::<(), dcmcodec_rle::RleError>(())
+                    Ok(())
                 })
             })
             .collect();

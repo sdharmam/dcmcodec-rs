@@ -24,6 +24,7 @@ from pydicom.encaps import generate_frames
 ROOT = Path(__file__).resolve().parent.parent
 DCMCODEC = ROOT / "target/release/dcmcodec"
 DCMTK = ROOT / "bench/build/dcmtk_bench"
+RUST_BENCH = ROOT / "target/release/dcmcodec-bench"
 BUILD = ROOT / "bench/build"
 
 
@@ -48,6 +49,20 @@ def interleave(planar, ds):
     dt = np.dtype(f"<u{ds.BitsAllocated // 8}")
     a = np.frombuffer(bytes(planar), dt).reshape(-1, 3, ds.Rows, ds.Columns)
     return a.transpose(0, 2, 3, 1).tobytes()
+
+
+def call_overhead_ms():
+    """Python-call cost of one pylibjpeg-rle decode (a 1x1 frame does ~no work)."""
+    tiny = rle.encode_pixel_data(b"\x07", rows=1, columns=1, samples_per_pixel=1, bits_allocated=8)
+    kw = dict(rows=1, columns=1, samples_per_pixel=1, bits_allocated=8)
+    return median_ms(lambda: rle.decode_pixel_data(tiny, version=2, **kw), 2000)
+
+
+def fmt_ms(ms):
+    return f"{ms:,.1f} ms" if ms >= 10 else f"{ms:.2f} ms" if ms >= 0.1 else f"{ms * 1e3:.0f} µs"
+
+
+SUMMARY = []
 
 
 def run_cmd(args):
@@ -90,6 +105,7 @@ def bench(path, iterations):
     compressed, uncompressed = (r.GetImage() for r in readers)
     out = compressed.GetBuffer().encode("utf-8", errors="surrogateescape")
     t = median_ms(compressed.GetBuffer, iterations) - median_ms(uncompressed.GetBuffer, iterations)
+    t = max(t, 1e-3)  # guard against timer noise on tiny images
     results["GDCM 3.2.6 (C++)"] = (t, digest(interleave(out, ds)) == ref or digest(out) == ref)
 
     # --- Python: pydicom built-in decoder ---
@@ -100,8 +116,16 @@ def bench(path, iterations):
     def plj():
         return [rle.decode_pixel_data(f, version=2, **kw) for f in frames]
     out = b"".join(plj())
-    t = median_ms(plj, iterations)
+    t = median_ms(plj, iterations) - OVERHEAD_MS * len(frames)
     results["pylibjpeg-rle 2.2 (Rust, Python API)"] = (t, digest(interleave(out, ds)) == ref)
+
+    # --- Rust: dicom-rs's RLE decoder, called in-process from Rust. The
+    # harness asserts its output is identical to dcmcodec's.
+    out = subprocess.run([RUST_BENCH, path, str(iterations)], check=True,
+                         capture_output=True, text=True).stdout
+    value = dict(line.split("=") for line in out.split())["dicom-rs"]
+    if value != "unsupported":
+        results["dicom-rs 0.10 (Rust)"] = (float(value), True)
 
     # --- Rust: dcmcodec ---
     raw = BUILD / (path.stem + ".dcmcodec.raw")
@@ -109,8 +133,9 @@ def bench(path, iterations):
     ok = digest(raw.read_bytes()) == ref
     t = run_cmd([DCMCODEC, "bench", path, "--iterations", str(iterations)])
     results["dcmcodec (Rust), 1 thread"] = (t, ok)
-    t = run_cmd([DCMCODEC, "bench", path, "--iterations", str(iterations), "--threads", "8"])
-    results["dcmcodec (Rust), 8 threads"] = (t, ok)
+    if n > 1:
+        t = run_cmd([DCMCODEC, "bench", path, "--iterations", str(iterations), "--threads", "8"])
+        results["dcmcodec (Rust), 8 threads"] = (t, ok)
 
     print(f"\n## {path.name}: {n} frame(s), {ds.Columns}x{ds.Rows}, "
           f"{ds.SamplesPerPixel} sample(s), {ds.BitsAllocated}-bit, {decoded_mb:.1f} MB decoded\n")
@@ -118,10 +143,24 @@ def bench(path, iterations):
     print("| Decoder | Median time | Throughput | vs DCMTK | Output matches pydicom |")
     print("|---|---|---|---|---|")
     for name, (ms, ok) in sorted(results.items(), key=lambda kv: kv[1][0]):
-        print(f"| {name} | {ms:,.1f} ms | {decoded_mb / ms * 1e3:,.0f} MB/s | "
+        print(f"| {name} | {fmt_ms(ms)} | {decoded_mb / ms * 1e3:,.0f} MB/s | "
               f"{base / ms:.2f}x | {'yes' if ok else '**NO**'} |")
 
 
+    ours = results["dcmcodec (Rust), 1 thread"][0]
+    others = {k: v[0] for k, v in results.items() if not k.startswith("dcmcodec")}
+    fastest_other = min(others, key=others.get)
+    SUMMARY.append((path.name, ours, fastest_other, others[fastest_other],
+                    all(ok for _, ok in results.values())))
+
+
 if __name__ == "__main__":
+    OVERHEAD_MS = call_overhead_ms()
+    print(f"pylibjpeg-rle Python call overhead: {OVERHEAD_MS * 1e3:.2f} µs per frame (subtracted)")
     for p in sys.argv[1:]:
-        bench(Path(p), iterations=15)
+        bench(Path(p), iterations=30)
+    print("\n## Summary: dcmcodec (1 thread) vs the fastest other decoder\n")
+    print("| File | dcmcodec, 1 thread | Fastest other decoder | Its time | dcmcodec faster by | All outputs match |")
+    print("|---|---|---|---|---|---|")
+    for name, ours, other, t, ok in SUMMARY:
+        print(f"| {name} | {fmt_ms(ours)} | {other} | {fmt_ms(t)} | {t / ours:.2f}x | {'yes' if ok else '**NO**'} |")

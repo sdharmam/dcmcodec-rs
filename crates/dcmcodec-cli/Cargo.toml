@@ -13,6 +13,10 @@ path = "src/main.rs"
 [dependencies]
 dcmcodec-core.workspace = true
 dcmcodec-rle.workspace = true
+dcmcodec-jpegll.workspace = true
 dicom-core = "0.10"
 dicom-dictionary-std = "0.10"
 dicom-object = "0.10"
+
+[dev-dependencies]
+sha2 = "0.10"
