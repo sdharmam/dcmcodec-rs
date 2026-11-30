@@ -246,8 +246,8 @@ fn random_mutations_never_panic() {
         let spp = if iteration % 2 == 0 { 1 } else { 3 };
         let bits = [8, 16, 32][rng.below(3) as usize];
         let info = info(
-            1 + rng.below(20) as u16,
-            1 + rng.below(20) as u16,
+            1 + rng.below(64) as u16,
+            1 + rng.below(64) as u16,
             spp,
             bits,
         );

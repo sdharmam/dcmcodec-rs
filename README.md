@@ -34,6 +34,7 @@ crates/
   dcmcodec-cli    `dcmcodec` command-line tool (uses dicom-rs to read files)
 testdata/         sample RLE files + pydicom-decoded reference output
 scripts/          make_reference.py: regenerates the reference output
+bench/            benchmark vs DCMTK, GDCM, pylibjpeg-rle and pydicom
 ```
 
 ## Usage
@@ -52,7 +53,7 @@ Command line:
 cargo build --release
 target/release/dcmcodec info   testdata/MR_small_RLE.dcm
 target/release/dcmcodec decode testdata/MR_small_RLE.dcm -o out.raw
-target/release/dcmcodec bench  testdata/SC_rgb_rle_32bit_2frame.dcm
+target/release/dcmcodec bench  testdata/SC_rgb_rle_32bit_2frame.dcm --threads 8
 ```
 
 `DecodeOptions` lets you choose:
@@ -78,23 +79,24 @@ cargo test --workspace
 
 ## Performance
 
-Measured on an Apple Silicon Mac with `dcmcodec bench` (release build, one
-thread, file parsing excluded):
+Decoding clinical-size RLE files on an Apple M3 Pro, with every decoder's
+output verified against pydicom (full method and caveats in
+[bench/README.md](bench/README.md)):
 
-| File | Decoded size | Time per file | Throughput |
-|---|---|---|---|
-| SC_rgb_rle_32bit_2frame (100×100 RGB, 32-bit, 2 frames) | 240 KB | ~108 µs | ~2.2 GB/s |
-| MR_small_RLE (64×64, 16-bit) | 8 KB | ~4.4 µs | ~1.9 GB/s |
-
-For context, pure-Python pydicom took ~830 µs and ~500 µs for the same
-files. Its time includes reading the file, so this is not a like-for-like
-codec benchmark. A fair comparison against GDCM/DCMTK is on the roadmap.
+| Decoder | 100-slice 512×512 CT (52 MB) | 10-frame 1024×1024 RGB (31 MB) |
+|---|---|---|
+| **dcmcodec, 8 threads** | **3.5 ms** (31× DCMTK) | **4.4 ms** (15×) |
+| **dcmcodec, 1 thread** | **15.4 ms** (7×) | **20.3 ms** (3.3×) |
+| pylibjpeg-rle (Rust, via Python) | 33.5 ms | 36.0 ms |
+| DCMTK 3.6.9 (C++) | 106.9 ms | 68.0 ms |
+| GDCM 3.2.6 (C++) | 410.1 ms | 199.7 ms |
+| pydicom 3.0 (pure Python) | 417.6 ms | 874.6 ms |
 
 ## Roadmap
 
 1. **Fuzzing in CI:** `cargo fuzz` targets per codec (the mutation test is
    a stand-in).
-2. **Benchmarks against GDCM, DCMTK and pylibjpeg-rle** on real CT/MR series.
+2. **Benchmarks on real CT/MR series** (the current ones use clinical-size synthetic data).
 3. **JPEG-LS** (the CharLS replacement): lossless and near-lossless.
 4. **HTJ2K decoder** with multithreaded code-block decoding: the speed
    win for browser viewers and AI pipelines.

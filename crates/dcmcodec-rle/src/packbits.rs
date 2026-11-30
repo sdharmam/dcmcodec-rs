@@ -34,18 +34,57 @@ pub(crate) fn decode_strided(
 ) -> Result<(), PackBitsError> {
     debug_assert!(len == 0 || base + (len - 1) * stride < out.len());
     if stride == 1 {
-        // Fast path (8-bit grayscale, or planar 8-bit colour): one slice.
+        // The plane is one contiguous slice.
+        let plane = &mut out[base..base + len];
+        let (read, written) = decode_bulk(src, plane);
         let mut sink = Contiguous {
-            plane: &mut out[base..base + len],
+            plane: &mut plane[written..],
             pos: 0,
         };
-        decode_with(src, len, strict, &mut sink)
+        decode_with(&src[read..], len - written, strict, &mut sink).map_err(|e| match e {
+            PackBitsError::Short(n) => PackBitsError::Short(written + n),
+            other => other,
+        })
     } else {
         // Iterating over the destination removes per-byte bounds checks and
         // makes writing outside the plane impossible by construction.
         let mut sink = Strided(out[base..].iter_mut().step_by(stride).take(len));
         decode_with(src, len, strict, &mut sink)
     }
+}
+
+/// Bulk decoder for the bulk of a contiguous plane.
+///
+/// Every literal or replicate run is at most 128 bytes, so while there are at
+/// least 128 bytes left in the plane and 129 in the input, it always copies
+/// or fills a fixed 128-byte block, then advances by the run's true length.
+/// Bytes past the true length are overwritten by the next run. A fixed size
+/// lets the compiler emit a few vector moves instead of calling `memcpy` for
+/// every 1-3 byte run, which dominates on noisy images.
+///
+/// Returns `(bytes read, bytes written)`; the caller finishes the tail (and
+/// handles errors, clipping and strict mode) with the general decoder. No run
+/// here can overrun the plane, since each one fits in the 128-byte margin.
+fn decode_bulk(src: &[u8], plane: &mut [u8]) -> (usize, usize) {
+    const BLOCK: usize = 128;
+    let (mut i, mut pos) = (0usize, 0usize);
+    while pos + BLOCK <= plane.len() && i + BLOCK < src.len() {
+        let n = src[i] as i8;
+        i += 1;
+        let dst: &mut [u8; BLOCK] = (&mut plane[pos..pos + BLOCK]).try_into().unwrap();
+        if n >= 0 {
+            let src_block: &[u8; BLOCK] = src[i..i + BLOCK].try_into().unwrap();
+            *dst = *src_block;
+            let count = n as usize + 1;
+            i += count;
+            pos += count;
+        } else if n != -128 {
+            *dst = [src[i]; BLOCK];
+            i += 1;
+            pos += (1 - n as isize) as usize;
+        }
+    }
+    (i, pos)
 }
 
 /// Where decoded bytes go. Callers never pass more bytes than the plane has

@@ -3,7 +3,7 @@
 //! ```text
 //! dcmcodec info   <file.dcm>
 //! dcmcodec decode <file.dcm> -o <out.raw> [--planar] [--strict]
-//! dcmcodec bench  <file.dcm> [--iterations N]
+//! dcmcodec bench  <file.dcm> [--iterations N] [--threads N]
 //! ```
 
 use std::error::Error;
@@ -22,10 +22,12 @@ const USAGE: &str = "\
 usage:
   dcmcodec info   <file.dcm>
   dcmcodec decode <file.dcm> -o <out.raw> [--planar] [--strict]
-  dcmcodec bench  <file.dcm> [--iterations N]
+  dcmcodec bench  <file.dcm> [--iterations N] [--threads N]
 
 decode writes every frame, back to back, as raw little-endian samples
-(interleaved unless --planar is given).";
+(interleaved unless --planar is given). bench times decoding only (the file
+is read once up front) and reports the median of all iterations; --threads
+decodes frames in parallel.";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -44,6 +46,7 @@ fn run(args: &[String]) -> Result<()> {
     let mut output = None;
     let mut options = DecodeOptions::default();
     let mut iterations = 200usize;
+    let mut threads = 1usize;
 
     let mut it = rest.iter();
     while let Some(arg) = it.next() {
@@ -54,6 +57,7 @@ fn run(args: &[String]) -> Result<()> {
             "--iterations" => {
                 iterations = it.next().ok_or("--iterations needs a number")?.parse()?
             }
+            "--threads" => threads = it.next().ok_or("--threads needs a number")?.parse()?,
             "-h" | "--help" => return Err(USAGE.into()),
             other if file.is_none() && !other.starts_with('-') => file = Some(PathBuf::from(other)),
             other => return Err(format!("unexpected argument `{other}`\n\n{USAGE}").into()),
@@ -64,7 +68,7 @@ fn run(args: &[String]) -> Result<()> {
     match command.as_str() {
         "info" => info(&file),
         "decode" => decode(&file, &output.ok_or("decode needs -o <out.raw>")?, &options),
-        "bench" => bench(&file, iterations, &options),
+        "bench" => bench(&file, iterations, threads.max(1), &options),
         _ => Err(USAGE.into()),
     }
 }
@@ -169,21 +173,63 @@ fn decode(path: &Path, output: &Path, options: &DecodeOptions) -> Result<()> {
     Ok(())
 }
 
-fn bench(path: &Path, iterations: usize, options: &DecodeOptions) -> Result<()> {
+fn bench(path: &Path, iterations: usize, threads: usize, options: &DecodeOptions) -> Result<()> {
     let image = load(path)?;
-    let mut out = vec![0u8; image.frame.frame_size()? * image.frames.len()];
-    decode_all(&image, options, &mut out)?; // warm up
-    let start = Instant::now();
-    for _ in 0..iterations {
-        decode_all(&image, options, &mut out)?;
+    let frame_size = image.frame.frame_size()?;
+    let mut out = vec![0u8; frame_size * image.frames.len()];
+    let mut times = Vec::with_capacity(iterations);
+
+    for i in 0..=iterations {
+        let start = Instant::now();
+        if threads == 1 {
+            decode_all(&image, options, &mut out)?;
+        } else {
+            decode_parallel(&image, options, &mut out, threads)?;
+        }
+        if i > 0 {
+            // iteration 0 is a warm-up
+            times.push(start.elapsed().as_secs_f64());
+        }
     }
-    let seconds = start.elapsed().as_secs_f64();
-    let mb = (out.len() * iterations) as f64 / 1e6;
+    times.sort_by(f64::total_cmp);
+    let median = times[times.len() / 2];
     println!(
-        "{iterations} decodes in {:.1} ms: {:.1} µs per file, {:.0} MB/s decoded",
-        seconds * 1e3,
-        seconds * 1e6 / iterations as f64,
-        mb / seconds
+        "{} frame(s), {iterations} iterations, {threads} thread(s): median {:.3} ms per file, {:.0} MB/s decoded",
+        image.frames.len(),
+        median * 1e3,
+        out.len() as f64 / 1e6 / median
     );
+    println!("median_ms={:.4}", median * 1e3);
     Ok(())
+}
+
+/// Decodes frames on `threads` OS threads. Each thread owns a disjoint slice
+/// of the output, so the compiler guarantees there are no data races.
+fn decode_parallel(
+    image: &RleImage,
+    options: &DecodeOptions,
+    out: &mut [u8],
+    threads: usize,
+) -> Result<()> {
+    let size = image.frame.frame_size()?;
+    let per_thread = image.frames.len().div_ceil(threads).max(1);
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = image
+            .frames
+            .chunks(per_thread)
+            .zip(out.chunks_mut(per_thread * size))
+            .map(|(fragments, dst)| {
+                scope.spawn(move || {
+                    for (fragment, frame_out) in fragments.iter().zip(dst.chunks_exact_mut(size)) {
+                        decode_frame_into(fragment, &image.frame, options, frame_out)?;
+                    }
+                    Ok::<(), dcmcodec_rle::RleError>(())
+                })
+            })
+            .collect();
+        for w in workers {
+            w.join().map_err(|_| "decoder thread panicked")??;
+        }
+        Ok(())
+    })
 }

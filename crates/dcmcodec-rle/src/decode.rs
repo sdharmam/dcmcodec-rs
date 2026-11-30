@@ -109,25 +109,100 @@ fn decode_segments(
     options: &DecodeOptions,
     out: &mut [u8],
 ) -> Result<(), RleError> {
-    for (segment, &(start, end)) in segments.ranges[..segments.count].iter().enumerate() {
-        let (base, stride) = geometry.plane_layout(segment, options.layout);
-        decode_strided(
-            &input[start..end],
-            out,
-            base,
-            stride,
-            geometry.pixels,
-            options.strict,
-        )
-        .map_err(|e| match e {
-            PackBitsError::Short(decoded) => RleError::SegmentTooShort {
+    let count = segments.count;
+    let pixels = geometry.pixels;
+    let interleave = options.layout == PlanarConfiguration::Interleaved && count > 1;
+
+    if !interleave {
+        // Each plane is contiguous (8-bit grayscale, planar 8-bit colour) or
+        // a simple stride (planar multi-byte): write it in place.
+        for segment in 0..count {
+            let (base, stride) = geometry.plane_layout(segment, options.layout);
+            decode_segment(
+                input,
+                segments,
                 segment,
-                expected: geometry.pixels,
-                decoded,
-            },
-            PackBitsError::TruncatedLiteral => RleError::TruncatedLiteral { segment },
-            PackBitsError::Overrun => RleError::SegmentOverrun { segment },
-        })?;
+                out,
+                base,
+                stride,
+                pixels,
+                options.strict,
+            )?;
+        }
+        return Ok(());
     }
+
+    // Interleaved multi-byte or colour output. Writing byte by byte with a
+    // stride is slow, so decode every plane contiguously into scratch space
+    // (fast memcpy/fill), then interleave in one pass.
+    let mut scratch = vec![0u8; geometry.frame_size];
+    for segment in 0..count {
+        decode_segment(
+            input,
+            segments,
+            segment,
+            &mut scratch,
+            segment * pixels,
+            1,
+            pixels,
+            options.strict,
+        )?;
+    }
+    let mut bases = [0usize; MAX_SEGMENTS];
+    for (segment, base) in bases[..count].iter_mut().enumerate() {
+        *base = geometry
+            .plane_layout(segment, PlanarConfiguration::Interleaved)
+            .0;
+    }
+    // A fixed pixel size per call lets the compiler unroll and vectorise.
+    macro_rules! dispatch {
+        ($($n:literal)*) => {
+            match count {
+                $($n => interleave_planes::<$n>(&scratch, pixels, &bases, out),)*
+                _ => unreachable!("segment count is validated to be 2..=15"),
+            }
+        };
+    }
+    dispatch!(2 3 4 5 6 7 8 9 10 11 12 13 14 15);
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_segment(
+    input: &[u8],
+    segments: &Segments,
+    segment: usize,
+    out: &mut [u8],
+    base: usize,
+    stride: usize,
+    pixels: usize,
+    strict: bool,
+) -> Result<(), RleError> {
+    let (start, end) = segments.ranges[segment];
+    decode_strided(&input[start..end], out, base, stride, pixels, strict).map_err(|e| match e {
+        PackBitsError::Short(decoded) => RleError::SegmentTooShort {
+            segment,
+            expected: pixels,
+            decoded,
+        },
+        PackBitsError::TruncatedLiteral => RleError::TruncatedLiteral { segment },
+        PackBitsError::Overrun => RleError::SegmentOverrun { segment },
+    })
+}
+
+/// Scatters `N` contiguous byte planes into `N`-byte pixels. `bases[s]` is
+/// where plane `s` goes within each pixel.
+fn interleave_planes<const N: usize>(
+    scratch: &[u8],
+    pixels: usize,
+    bases: &[usize; MAX_SEGMENTS],
+    out: &mut [u8],
+) {
+    let planes: [&[u8]; N] = core::array::from_fn(|s| &scratch[s * pixels..(s + 1) * pixels]);
+    let bases: [usize; N] = core::array::from_fn(|s| bases[s] % N);
+    for (i, pixel) in out.chunks_exact_mut(N).enumerate().take(pixels) {
+        for s in 0..N {
+            pixel[bases[s]] = planes[s][i];
+        }
+    }
 }
