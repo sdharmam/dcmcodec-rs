@@ -1,0 +1,17 @@
+[workspace]
+resolver = "2"
+members = ["crates/dcmcodec-core", "crates/dcmcodec-rle", "crates/dcmcodec-cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+rust-version = "1.81"
+
+[workspace.dependencies]
+dcmcodec-core = { path = "crates/dcmcodec-core" }
+dcmcodec-rle = { path = "crates/dcmcodec-rle" }
+
+[profile.release]
+codegen-units = 1
+lto = "thin"

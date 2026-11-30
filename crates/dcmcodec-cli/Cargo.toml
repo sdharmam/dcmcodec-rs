@@ -1,0 +1,18 @@
+[package]
+name = "dcmcodec-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "dcmcodec"
+path = "src/main.rs"
+
+[dependencies]
+dcmcodec-core.workspace = true
+dcmcodec-rle.workspace = true
+dicom-core = "0.10"
+dicom-dictionary-std = "0.10"
+dicom-object = "0.10"

@@ -1,0 +1,10 @@
+[package]
+name = "dcmcodec-rle"
+description = "Memory-safe DICOM RLE Lossless (1.2.840.10008.1.2.5) decoder and encoder"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+dcmcodec-core.workspace = true
