@@ -52,6 +52,9 @@ pub struct DecodeOptions {
     pub limits: Limits,
     /// Limits on tiles, precincts, code-blocks and layers.
     pub j2k_limits: J2kLimits,
+    /// Threads used to decode code-blocks (0 or 1: the calling thread
+    /// only). Needs the crate's `std` feature; ignored without it.
+    pub threads: usize,
 }
 
 /// The main header of a codestream.
@@ -300,7 +303,7 @@ fn decode(
         let rect = Rect { x0, y0, x1, y1 };
         let mut tile = Tile::new(rect, &siz.comps, params, &mut budget)?;
         tile.read_packets(&data_buf, packed, strict)?;
-        let coeffs = decode_blocks(&mut tile, &mut t1)?;
+        let coeffs = decode_blocks(&tile, &mut t1, options.threads)?;
         let coeffs = inverse_transforms(&tile, coeffs);
         write_tile(&tile, coeffs, siz, info, options.layout, out)?;
     }
@@ -330,8 +333,8 @@ fn check_params(params: &Params, siz: &codestream::Siz) -> Result<(), J2kError> 
 }
 
 /// Decodes every code-block of a tile into per-component coefficient
-/// buffers (inverse quantisation included).
-fn decode_blocks(tile: &mut Tile, t1: &mut T1) -> Result<Vec<Coeffs>, J2kError> {
+/// buffers (inverse quantisation included), on up to `threads` threads.
+fn decode_blocks(tile: &Tile, t1: &mut T1, threads: usize) -> Result<Vec<Coeffs>, J2kError> {
     let mut coeffs: Vec<Coeffs> = tile
         .comps
         .iter()
@@ -344,78 +347,155 @@ fn decode_blocks(tile: &mut Tile, t1: &mut T1) -> Result<Vec<Coeffs>, J2kError> 
             }
         })
         .collect();
-    for cb in &tile.blocks {
-        if cb.segments.is_empty() {
-            continue;
-        }
-        let tc = &tile.comps[cb.comp as usize];
-        let res = &tc.resolutions[cb.res as usize];
-        let band = &res.bands[cb.band as usize];
-        let (w, h) = (cb.rect.width() as usize, cb.rect.height() as usize);
-        if w == 0 || h == 0 {
-            continue;
-        }
-        let style = tc.coding.style;
-        if style & STYLE_HT != 0 {
-            if tc.roi != 0 {
-                return Err(J2kError::Unsupported("ROI in HT code-blocks"));
-            }
-            ht::decode(
-                &mut t1.data,
-                w,
-                h,
-                &cb.data,
-                &cb.segments,
-                band.mb,
-                cb.zbp,
-                style & STYLE_VCAUSAL != 0,
-            )?;
-        } else {
-            let planes = band.mb - cb.zbp as i32;
-            t1.decode(
-                w,
-                h,
-                &cb.data,
-                &cb.segments,
-                band.orient,
-                planes,
-                style,
-                tc.roi,
-            )?;
-        }
-        // Place the samples in the tile component buffer.
-        let stride = tc.rect.width() as usize;
-        let bx = (cb.rect.x0 - band.rect.x0 + band.xoff) as usize;
-        let by = (cb.rect.y0 - band.rect.y0 + band.yoff) as usize;
-        let rows = tc.rect.height() as usize;
-        if bx + w > stride || by + h > rows {
-            return Err(J2kError::InvalidData(
-                "code-block outside its tile component",
-            ));
-        }
-        match &mut coeffs[cb.comp as usize] {
-            Coeffs::Int(buf) => {
-                for y in 0..h {
-                    let src = &t1.data[y * w..y * w + w];
-                    let dst = &mut buf[(by + y) * stride + bx..(by + y) * stride + bx + w];
-                    for (d, &s) in dst.iter_mut().zip(src) {
-                        *d = s / 2;
+    let work: Vec<usize> = (0..tile.blocks.len())
+        .filter(|&i| {
+            let cb = &tile.blocks[i];
+            !cb.segments.is_empty() && cb.rect.width() > 0 && cb.rect.height() > 0
+        })
+        .collect();
+    #[cfg(feature = "std")]
+    if threads > 1 && work.len() > 1 {
+        return decode_blocks_parallel(tile, &work, threads, coeffs);
+    }
+    let _ = threads;
+    for &i in &work {
+        decode_block(tile, i, t1)?;
+        place_block(tile, i, &t1.data, &mut coeffs)?;
+    }
+    Ok(coeffs)
+}
+
+/// Decodes code-blocks on several threads. Each thread decodes a disjoint
+/// share of the blocks into its own buffer; the samples are then placed by
+/// this thread, so no buffer is shared mutably.
+#[cfg(feature = "std")]
+fn decode_blocks_parallel(
+    tile: &Tile,
+    work: &[usize],
+    threads: usize,
+    mut coeffs: Vec<Coeffs>,
+) -> Result<Vec<Coeffs>, J2kError> {
+    let threads = threads.min(work.len());
+    // Interleave blocks across threads so each gets a similar mix of
+    // resolutions (low resolutions have fewer, denser blocks).
+    // Per thread: the blocks it decoded, and their samples back to back.
+    type Decoded = Result<(Vec<usize>, Vec<i32>), J2kError>;
+    let results: Vec<Decoded> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..threads)
+            .map(|t| {
+                scope.spawn(move || {
+                    let mut t1 = T1::default();
+                    let mut mine = Vec::new();
+                    let mut samples = Vec::new();
+                    for &i in work.iter().skip(t).step_by(threads) {
+                        decode_block(tile, i, &mut t1)?;
+                        mine.push(i);
+                        samples.extend_from_slice(&t1.data);
                     }
+                    Ok((mine, samples))
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .unwrap_or(Err(J2kError::InvalidData("decoder thread panicked")))
+            })
+            .collect()
+    });
+    for r in results {
+        let (blocks, samples) = r?;
+        let mut offset = 0;
+        for i in blocks {
+            let cb = &tile.blocks[i];
+            let n = cb.rect.width() as usize * cb.rect.height() as usize;
+            place_block(tile, i, &samples[offset..offset + n], &mut coeffs)?;
+            offset += n;
+        }
+    }
+    Ok(coeffs)
+}
+
+/// Decodes code-block `i` into `t1.data`.
+fn decode_block(tile: &Tile, i: usize, t1: &mut T1) -> Result<(), J2kError> {
+    let cb = &tile.blocks[i];
+    let tc = &tile.comps[cb.comp as usize];
+    let band = &tc.resolutions[cb.res as usize].bands[cb.band as usize];
+    let (w, h) = (cb.rect.width() as usize, cb.rect.height() as usize);
+    let style = tc.coding.style;
+    if style & STYLE_HT != 0 {
+        if tc.roi != 0 {
+            return Err(J2kError::Unsupported("ROI in HT code-blocks"));
+        }
+        ht::decode(
+            &mut t1.data,
+            w,
+            h,
+            &cb.data,
+            &cb.segments,
+            band.mb,
+            cb.zbp,
+            style & STYLE_VCAUSAL != 0,
+        )
+    } else {
+        let planes = band.mb - cb.zbp as i32;
+        t1.decode(
+            w,
+            h,
+            &cb.data,
+            &cb.segments,
+            band.orient,
+            planes,
+            style,
+            tc.roi,
+        )
+    }
+}
+
+/// Dequantises the decoded samples of code-block `i` into its place in the
+/// tile component buffer.
+fn place_block(
+    tile: &Tile,
+    i: usize,
+    samples: &[i32],
+    coeffs: &mut [Coeffs],
+) -> Result<(), J2kError> {
+    let cb = &tile.blocks[i];
+    let tc = &tile.comps[cb.comp as usize];
+    let band = &tc.resolutions[cb.res as usize].bands[cb.band as usize];
+    let (w, h) = (cb.rect.width() as usize, cb.rect.height() as usize);
+    let stride = tc.rect.width() as usize;
+    let bx = (cb.rect.x0 - band.rect.x0 + band.xoff) as usize;
+    let by = (cb.rect.y0 - band.rect.y0 + band.yoff) as usize;
+    let rows = tc.rect.height() as usize;
+    if bx + w > stride || by + h > rows || samples.len() < w * h {
+        return Err(J2kError::InvalidData(
+            "code-block outside its tile component",
+        ));
+    }
+    match &mut coeffs[cb.comp as usize] {
+        Coeffs::Int(buf) => {
+            for y in 0..h {
+                let src = &samples[y * w..y * w + w];
+                let dst = &mut buf[(by + y) * stride + bx..(by + y) * stride + bx + w];
+                for (d, &s) in dst.iter_mut().zip(src) {
+                    *d = s / 2;
                 }
             }
-            Coeffs::Float(buf) => {
-                let step = band.half_step;
-                for y in 0..h {
-                    let src = &t1.data[y * w..y * w + w];
-                    let dst = &mut buf[(by + y) * stride + bx..(by + y) * stride + bx + w];
-                    for (d, &s) in dst.iter_mut().zip(src) {
-                        *d = s as f32 * step;
-                    }
+        }
+        Coeffs::Float(buf) => {
+            let step = band.half_step;
+            for y in 0..h {
+                let src = &samples[y * w..y * w + w];
+                let dst = &mut buf[(by + y) * stride + bx..(by + y) * stride + bx + w];
+                for (d, &s) in dst.iter_mut().zip(src) {
+                    *d = s as f32 * step;
                 }
             }
         }
     }
-    Ok(coeffs)
+    Ok(())
 }
 
 fn inverse_transforms(tile: &Tile, mut coeffs: Vec<Coeffs>) -> Vec<Coeffs> {
@@ -443,8 +523,6 @@ fn write_tile(
     let r = tile.rect;
     let (tw, th) = (r.width() as usize, r.height() as usize);
     let n = tw * th;
-    // Integer samples (before DC shift) per component.
-    let mut samples: Vec<Vec<i32>> = Vec::with_capacity(coeffs.len());
     let mct = tile.params.mct;
     let mut coeffs = coeffs;
     if mct {
@@ -477,63 +555,67 @@ fn write_tile(
             }
         }
     }
-    for (c, buf) in coeffs.into_iter().enumerate() {
-        let comp = siz.comps[c];
-        let shift = if comp.signed {
-            0
-        } else {
-            1i64 << (comp.precision - 1)
-        };
-        let (lo, hi) = if comp.signed {
-            (
-                -(1i64 << (comp.precision - 1)),
-                (1i64 << (comp.precision - 1)) - 1,
-            )
-        } else {
-            (0, (1i64 << comp.precision) - 1)
-        };
-        let v: Vec<i32> = match buf {
-            Coeffs::Int(b) => b
-                .into_iter()
-                .map(|s| (s as i64 + shift).clamp(lo, hi) as i32)
-                .collect(),
-            Coeffs::Float(b) => b
-                .into_iter()
-                .map(|s| {
-                    let r = if s.is_nan() {
-                        0
-                    } else {
-                        round_ties_even(s).clamp(i32::MIN as f32, i32::MAX as f32) as i64
-                    };
-                    (r + shift).clamp(lo, hi) as i32
-                })
-                .collect(),
-        };
-        samples.push(v);
-    }
-
     let cols = info.columns as usize;
     let rows = info.rows as usize;
     let spp = info.samples_per_pixel as usize;
     let bps = if info.bits_allocated == 16 { 2 } else { 1 };
     let ox = (r.x0 - siz.x0) as usize;
     let oy = (r.y0 - siz.y0) as usize;
-    if ox + tw > cols || oy + th > rows {
-        return Err(J2kError::InvalidData("tile outside the image"));
+    if ox + tw > cols || oy + th > rows || n == 0 {
+        return if n == 0 {
+            Ok(())
+        } else {
+            Err(J2kError::InvalidData("tile outside the image"))
+        };
     }
-    for (c, s) in samples.iter().enumerate() {
+    let mut line = vec![0i32; tw];
+    for (c, buf) in coeffs.iter().enumerate() {
+        let comp = siz.comps[c];
+        let p = comp.precision as u32;
+        let (shift, lo, hi) = if comp.signed {
+            (0i32, -(1i32 << (p - 1)), (1i32 << (p - 1)) - 1)
+        } else {
+            (1i32 << (p - 1), 0, ((1i64 << p) - 1) as i32)
+        };
         for y in 0..th {
-            for x in 0..tw {
-                let v = s[y * tw + x];
-                let pixel = (oy + y) * cols + ox + x;
-                let index = match layout {
-                    PlanarConfiguration::Interleaved => pixel * spp + c,
-                    PlanarConfiguration::Planar => c * rows * cols + pixel,
-                } * bps;
+            // DC level shift and clamp one row.
+            match buf {
+                Coeffs::Int(b) => {
+                    for (d, &s) in line.iter_mut().zip(&b[y * tw..y * tw + tw]) {
+                        *d = s.saturating_add(shift).clamp(lo, hi);
+                    }
+                }
+                Coeffs::Float(b) => {
+                    for (d, &s) in line.iter_mut().zip(&b[y * tw..y * tw + tw]) {
+                        // NaN becomes 0; huge values saturate.
+                        let v = round_ties_even(s) as i32;
+                        *d = v.saturating_add(shift).clamp(lo, hi);
+                    }
+                }
+            }
+            let pixel = (oy + y) * cols + ox;
+            let planar = layout == PlanarConfiguration::Planar;
+            if planar || spp == 1 {
+                let start = (if planar { c * rows * cols } else { 0 } + pixel) * bps;
+                let dst = &mut out[start..start + tw * bps];
                 if bps == 2 {
-                    out[index..index + 2].copy_from_slice(&(v as u16).to_le_bytes());
+                    for (d, &v) in dst.chunks_exact_mut(2).zip(&line) {
+                        d.copy_from_slice(&(v as u16).to_le_bytes());
+                    }
                 } else {
-                    out[index] = v as u8;
+                    for (d, &v) in dst.iter_mut().zip(&line) {
+                        *d = v as u8;
+                    }
+                }
+            } else {
+                let start = pixel * spp * bps;
+                let dst = &mut out[start..start + tw * spp * bps];
+                for (d, &v) in dst.chunks_exact_mut(spp * bps).zip(&line) {
+                    if bps == 2 {
+                        d[2 * c..2 * c + 2].copy_from_slice(&(v as u16).to_le_bytes());
+                    } else {
+                        d[c] = v as u8;
+                    }
                 }
             }
         }

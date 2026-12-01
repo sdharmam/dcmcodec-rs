@@ -6,7 +6,7 @@
 //!
 //! ```text
 //! dcmcodec info   <file.dcm>
-//! dcmcodec decode <file.dcm> -o <out.raw> [--planar] [--strict]
+//! dcmcodec decode <file.dcm> -o <out.raw> [--planar] [--strict] [--threads N]
 //! dcmcodec bench  <file.dcm> [--iterations N] [--threads N]
 //! ```
 
@@ -24,7 +24,7 @@ type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 const USAGE: &str = "\
 usage:
   dcmcodec info   <file.dcm>
-  dcmcodec decode <file.dcm> -o <out.raw> [--planar] [--strict]
+  dcmcodec decode <file.dcm> -o <out.raw> [--planar] [--strict] [--threads N]
   dcmcodec bench  <file.dcm> [--iterations N] [--threads N]
 
 Supports RLE Lossless, JPEG Lossless (Process 14), JPEG-LS, JPEG 2000 and HTJ2K
@@ -33,13 +33,17 @@ files.
 decode writes every frame, back to back, as raw little-endian samples
 (interleaved unless --planar is given). bench times decoding only (the file
 is read once up front) and reports the median of all iterations; --threads
-decodes frames in parallel.";
+decodes frames in parallel (or, for a single JPEG 2000 frame, its
+code-blocks).";
 
 /// Options shared by every codec.
 #[derive(Debug, Clone, Copy, Default)]
 struct Options {
     layout: PlanarConfiguration,
     strict: bool,
+    /// Threads inside one frame (JPEG 2000 code-blocks); used when frames
+    /// are not decoded in parallel.
+    block_threads: usize,
 }
 
 fn main() -> ExitCode {
@@ -80,7 +84,10 @@ fn run(args: &[String]) -> Result<()> {
 
     match command.as_str() {
         "info" => info(&file),
-        "decode" => decode(&file, &output.ok_or("decode needs -o <out.raw>")?, &options),
+        "decode" => {
+            options.block_threads = threads.max(1);
+            decode(&file, &output.ok_or("decode needs -o <out.raw>")?, &options)
+        }
         "bench" => bench(&file, iterations, threads.max(1), &options),
         _ => Err(USAGE.into()),
     }
@@ -153,6 +160,7 @@ impl Codec {
                 let o = dcmcodec_j2k::DecodeOptions {
                     layout: options.layout,
                     strict: options.strict,
+                    threads: options.block_threads,
                     ..Default::default()
                 };
                 dcmcodec_j2k::decode_frame_into(input, info, &o, out)?
@@ -373,6 +381,15 @@ fn decode(path: &Path, output: &Path, options: &Options) -> Result<()> {
 
 fn bench(path: &Path, iterations: usize, threads: usize, options: &Options) -> Result<()> {
     let image = load(path)?;
+    // A single JPEG 2000 frame is split by code-block instead of by frame.
+    let mut options = *options;
+    let threads = if image.frames.len() == 1 && image.codec == Codec::Jpeg2000 {
+        options.block_threads = threads;
+        1
+    } else {
+        threads
+    };
+    let options = &options;
     let frame_size = image.frame.frame_size()?;
     let mut out = vec![0u8; frame_size * image.frames.len()];
     let mut times = Vec::with_capacity(iterations);

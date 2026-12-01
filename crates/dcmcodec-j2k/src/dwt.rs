@@ -28,10 +28,11 @@ const STRIP: usize = 32;
 
 /// Sample type of a transform: `i32` for 5/3, `f32` for 9/7.
 pub(crate) trait Lifting: Copy + Default {
-    /// Synthesises one interleaved line from `low` (`sn` samples) and
-    /// `high` (`dn` samples) into `out`. `cas` is the parity of the first
-    /// sample's coordinate (1 = the line starts with a high-pass sample).
-    fn line(low: &[Self], high: &[Self], out: &mut [Self], cas: bool);
+    /// Synthesises one line. `low` (`sn` samples) and `high` (`dn`
+    /// samples) are lifted in place, then interleaved into `out`. `cas` is
+    /// the parity of the first sample's coordinate (1 = the line starts with
+    /// a high-pass sample).
+    fn line(low: &mut [Self], high: &mut [Self], out: &mut [Self], cas: bool);
     /// Same for `width`-wide row vectors: `low` holds `sn` rows, `high` holds
     /// `dn` rows and `out` receives `sn + dn` rows, all with stride `width`.
     fn rows(
@@ -51,36 +52,60 @@ fn clamp_index(i: isize, n: usize) -> usize {
 }
 
 impl Lifting for i32 {
-    fn line(low: &[i32], high: &[i32], out: &mut [i32], cas: bool) {
+    fn line(low: &mut [i32], high: &mut [i32], out: &mut [i32], cas: bool) {
         let (sn, dn) = (low.len(), high.len());
-        let n = sn + dn;
-        if n == 1 {
+        if sn + dn == 1 {
             out[0] = if cas { high[0] / 2 } else { low[0] };
             return;
         }
+        let p2 = |a: i32, b: i32| a.wrapping_add(b).wrapping_add(2) >> 2;
         if !cas {
-            // Even samples are low-pass: X(2j) = L(j) - (H(j-1) + H(j) + 2) >> 2.
-            for j in 0..sn {
-                let a = high[clamp_index(j as isize - 1, dn)];
-                let b = high[j.min(dn - 1)];
-                out[2 * j] = low[j].wrapping_sub(a.wrapping_add(b).wrapping_add(2) >> 2);
+            // L(j) -= (H(j-1) + H(j) + 2) >> 2, with H(-1) = H(0) and H(dn) = H(dn-1).
+            low[0] = low[0].wrapping_sub(p2(high[0], high[0]));
+            let m = sn.min(dn);
+            for (l, w) in low[1..m].iter_mut().zip(high.windows(2)) {
+                *l = l.wrapping_sub(p2(w[0], w[1]));
             }
-            for j in 0..dn {
-                let a = out[2 * j];
-                let b = out[2 * (j + 1).min(sn - 1)];
-                out[2 * j + 1] = high[j].wrapping_add(a.wrapping_add(b) >> 1);
+            if sn > dn {
+                low[sn - 1] = low[sn - 1].wrapping_sub(p2(high[dn - 1], high[dn - 1]));
+            }
+            // H(j) += (L(j) + L(j+1)) >> 1, with L(sn) = L(sn-1).
+            for (h, w) in high.iter_mut().zip(low.windows(2)) {
+                *h = h.wrapping_add(w[0].wrapping_add(w[1]) >> 1);
+            }
+            if dn >= sn {
+                high[sn - 1] =
+                    high[sn - 1].wrapping_add(low[sn - 1].wrapping_add(low[sn - 1]) >> 1);
+            }
+            for (j, &l) in low.iter().enumerate() {
+                out[2 * j] = l;
+            }
+            for (j, &h) in high.iter().enumerate() {
+                out[2 * j + 1] = h;
             }
         } else {
-            // Odd samples are low-pass.
-            for j in 0..sn {
-                let a = high[j];
-                let b = high[(j + 1).min(dn - 1)];
-                out[2 * j + 1] = low[j].wrapping_sub(a.wrapping_add(b).wrapping_add(2) >> 2);
+            // L(j) -= (H(j) + H(j+1) + 2) >> 2, with H(dn) = H(dn-1).
+            for (l, w) in low.iter_mut().zip(high.windows(2)) {
+                *l = l.wrapping_sub(p2(w[0], w[1]));
             }
-            for j in 0..dn {
-                let a = out[2 * clamp_index(j as isize - 1, sn) + 1];
-                let b = out[2 * j.min(sn - 1) + 1];
-                out[2 * j] = high[j].wrapping_add(a.wrapping_add(b) >> 1);
+            if sn >= dn {
+                low[dn - 1] = low[dn - 1].wrapping_sub(p2(high[dn - 1], high[dn - 1]));
+            }
+            // H(j) += (L(j-1) + L(j)) >> 1, with L(-1) = L(0) and L(sn) = L(sn-1).
+            high[0] = high[0].wrapping_add(low[0].wrapping_add(low[0]) >> 1);
+            let m = dn.min(sn);
+            for (h, w) in high[1..m].iter_mut().zip(low.windows(2)) {
+                *h = h.wrapping_add(w[0].wrapping_add(w[1]) >> 1);
+            }
+            if dn > sn {
+                high[dn - 1] =
+                    high[dn - 1].wrapping_add(low[sn - 1].wrapping_add(low[sn - 1]) >> 1);
+            }
+            for (j, &h) in high.iter().enumerate() {
+                out[2 * j] = h;
+            }
+            for (j, &l) in low.iter().enumerate() {
+                out[2 * j + 1] = l;
             }
         }
     }
@@ -128,35 +153,39 @@ impl Lifting for i32 {
 
 /// One 9/7 lifting step: `out[target rows] += (left + right) · c`.
 impl Lifting for f32 {
-    fn line(low: &[f32], high: &[f32], out: &mut [f32], cas: bool) {
+    fn line(low: &mut [f32], high: &mut [f32], out: &mut [f32], cas: bool) {
         let (sn, dn) = (low.len(), high.len());
-        let n = sn + dn;
-        if n == 1 {
+        if sn + dn == 1 {
             out[0] = if cas { high[0] } else { low[0] };
             return;
         }
-        let (lp, hp) = if cas { (1, 0) } else { (0, 1) };
-        for j in 0..sn {
-            out[2 * j + lp] = low[j] * K;
-        }
-        for j in 0..dn {
-            out[2 * j + hp] = high[j] * TWO_INV_K;
-        }
-        // Each step updates one parity from its two neighbours, mirrored
-        // at the ends.
-        let step = |out: &mut [f32], parity: usize, c: f32| {
-            let mut i = parity;
-            while i < n {
-                let l = if i == 0 { out[1] } else { out[i - 1] };
-                let r = if i + 1 < n { out[i + 1] } else { out[i - 1] };
-                out[i] += (l + r) * c;
-                i += 2;
+        low.iter_mut().for_each(|v| *v *= K);
+        high.iter_mut().for_each(|v| *v *= TWO_INV_K);
+        // Each step adds (left + right) * c to one parity, the neighbours
+        // mirrored at the ends, exactly as OpenJPEG computes it.
+        if !cas {
+            lift_even(low, high, -DELTA);
+            lift_odd(high, low, -GAMMA);
+            lift_even(low, high, -BETA);
+            lift_odd(high, low, -ALPHA);
+            for (j, &l) in low.iter().enumerate() {
+                out[2 * j] = l;
             }
-        };
-        step(out, lp, -DELTA);
-        step(out, hp, -GAMMA);
-        step(out, lp, -BETA);
-        step(out, hp, -ALPHA);
+            for (j, &h) in high.iter().enumerate() {
+                out[2 * j + 1] = h;
+            }
+        } else {
+            lift_odd(low, high, -DELTA);
+            lift_even(high, low, -GAMMA);
+            lift_odd(low, high, -BETA);
+            lift_even(high, low, -ALPHA);
+            for (j, &h) in high.iter().enumerate() {
+                out[2 * j] = h;
+            }
+            for (j, &l) in low.iter().enumerate() {
+                out[2 * j + 1] = l;
+            }
+        }
     }
 
     fn rows(low: &[f32], high: &[f32], out: &mut [f32], sn: usize, dn: usize, w: usize, cas: bool) {
@@ -197,6 +226,38 @@ impl Lifting for f32 {
     }
 }
 
+/// Lifting step for samples that come first in each pair: `t(j) += (o(j-1)
+/// + o(j)) · c`, mirroring `o(-1) = o(0)` and `o(n) = o(n-1)`.
+fn lift_even(t: &mut [f32], o: &[f32], c: f32) {
+    let (n, m) = (t.len(), o.len());
+    if m == 0 {
+        return;
+    }
+    t[0] += (o[0] + o[0]) * c;
+    let k = n.min(m);
+    for (v, w) in t[1..k].iter_mut().zip(o.windows(2)) {
+        *v += (w[0] + w[1]) * c;
+    }
+    if n > m {
+        t[n - 1] += (o[m - 1] + o[m - 1]) * c;
+    }
+}
+
+/// Lifting step for samples that come second in each pair: `t(j) += (o(j)
+/// + o(j+1)) · c`, mirroring `o(m) = o(m-1)`.
+fn lift_odd(t: &mut [f32], o: &[f32], c: f32) {
+    let (n, m) = (t.len(), o.len());
+    if m == 0 {
+        return;
+    }
+    for (v, w) in t.iter_mut().zip(o.windows(2)) {
+        *v += (w[0] + w[1]) * c;
+    }
+    if n >= m {
+        t[m - 1] += (o[m - 1] + o[m - 1]) * c;
+    }
+}
+
 /// Inverse transform of one tile component, in place. `resolutions` holds
 /// the rectangle of every resolution level, lowest first; `stride` is the
 /// buffer's row length.
@@ -225,7 +286,7 @@ pub(crate) fn inverse<T: Lifting>(buf: &mut [T], stride: usize, resolutions: &[R
         // Horizontal synthesis of every row.
         for y in 0..h {
             let row = &mut buf[y * stride..y * stride + w];
-            let (low, high) = row.split_at(sn);
+            let (low, high) = row.split_at_mut(sn);
             T::line(low, high, &mut line[..w], cas);
             row.copy_from_slice(&line[..w]);
         }

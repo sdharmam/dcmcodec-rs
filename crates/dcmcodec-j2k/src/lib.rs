@@ -39,6 +39,12 @@
 //! transforms), mixed HT/classic code-blocks in one tile component, and HT
 //! code-blocks with more than one HT set (placeholder passes).
 //!
+//! # Threads
+//!
+//! The crate is `no_std`. With the `std` feature, [`DecodeOptions::threads`]
+//! decodes the code-blocks of a tile on several threads (scoped threads, each
+//! decoding a disjoint set of blocks into its own buffer; still no `unsafe`).
+//!
 //! # Safety model
 //!
 //! - no `unsafe` code;
@@ -54,6 +60,9 @@
 
 #![no_std]
 #![forbid(unsafe_code)]
+
+#[cfg(feature = "std")]
+extern crate std;
 
 extern crate alloc;
 
