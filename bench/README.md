@@ -1,9 +1,134 @@
 # Benchmarks
 
+- [JPEG-LS](#jpeg-ls): dcmcodec was fastest of 6 decoders on 7 of 8 files,
+  1.17–1.9× faster than CharLS 2.4.5, and tied with CharLS on the eighth.
 - [JPEG Lossless](#jpeg-lossless-process-14): dcmcodec was fastest of 6
   decoders on all 6 files, 1.1–1.7× faster than libjpeg-turbo on one thread.
 - [RLE Lossless](#rle-lossless): dcmcodec was fastest of 6 decoders on 8 of
   9 files.
+
+# JPEG-LS
+
+Measured 2026-12-01 on an Apple M3 Pro, release builds, one run of every
+decoder per file, interleaved file by file. The load average was 3.0 at the
+start and 4.5 at the end (earlier attempts, at a load average above 20
+while security agents scanned the disk, were discarded).
+
+**Files:** the real WG-04 clinical images (Philips MR and CR, Fuji CR, GE
+ultrasound, multi-frame CT) and the synthetic 100-slice CT, encoded by
+DCMTK's `dcmcjpls`: all of them lossless (`...4.80`), and the MR and the
+Fuji CR also near-lossless with NEAR = 2 (`...4.81`). DCMTK refuses
+near-lossless coding of signed data, so the CTs are lossless only. Built by
+`make_jpegls_data.sh`. DCMTK writes lossless files with a JPEG-LS precision
+of 16 bits even when Bits Stored is smaller; that affects every decoder the
+same way. The US image is line-interleaved RGB (DCMTK's default).
+
+**Decoders:**
+
+| Decoder | Language | How it was called |
+|---|---|---|
+| **dcmcodec** | Rust | `dcmcodec bench` |
+| CharLS 2.4.5 (Homebrew) | C++ | Native harness `charls_bench.cpp`, raw JPEG-LS frames in memory |
+| DCMTK 3.6.9 (its own CharLS 1.0 fork) | C++ | Native harness `dcmtk_bench.cpp`, `chooseRepresentation` |
+| GDCM 3.2.6 (bundled CharLS) | C++ | Python binding; the cost of copying the pixels into Python subtracted |
+| dicom-rs 0.10 (`charls` crate: CharLS 2.4.5 built from source) | Rust + C++ | In-process from Rust (`dcmcodec-bench`); output asserted identical to dcmcodec |
+| libjpeg 9 (Thomas Richter's, pylibjpeg-libjpeg 2.5) | C++ | Once per frame from Python |
+
+**Same rules for all of them:** the file is already in memory, only the
+decode is timed, and the median of 15 runs after a warm-up is reported.
+Every decoder's output was compared with CharLS's on every file before its
+time counted; all of them matched.
+
+## Results: median decode time, one thread
+
+| File | **dcmcodec** | CharLS 2.4.5 (C++) | DCMTK (C++) | GDCM (C++) | dicom-rs (Rust + CharLS) | libjpeg 9 (C++) |
+|---|---|---|---|---|---|---|
+| Philips MR 1024², 12-bit | **7.26 ms** | 10.0 ms | 12.0 ms | 11.4 ms | 10.8 ms | 37.3 ms |
+| Philips MR 1024², NEAR 2 | **8.19 ms** | 10.5 ms | 12.3 ms | 11.5 ms | 11.6 ms | 33.7 ms |
+| Philips CR 1841×1955, 15-bit | **30.7 ms** | 58.5 ms | 74.7 ms | 71.9 ms | 57.8 ms | 210.4 ms |
+| Fuji CR 1760², 10-bit | **15.9 ms** | 18.9 ms | 22.0 ms | 20.9 ms | 22.0 ms | 70.6 ms |
+| Fuji CR 1760², NEAR 2 | 17.0 ms | **16.8 ms** | 19.5 ms | 18.0 ms | 19.8 ms | 52.6 ms |
+| GE ultrasound 640×480 RGB | **4.09 ms** | 4.78 ms | 5.62 ms | 5.65 ms | 5.71 ms | 18.5 ms |
+| Multi-frame CT, 2 × 512² | **1.58 ms** | 2.39 ms | 2.54 ms | 2.47 ms | 2.43 ms | 7.36 ms |
+| 100-slice CT 512², 16-bit | **220.6 ms** | 280.7 ms | 330.9 ms | 326.8 ms | 321.4 ms | 1,123 ms |
+| *dcmcodec vs CharLS* | | *0.99–1.90×* | | | | |
+
+With 8 threads (frame-level), the 100-slice CT decodes in **40.3 ms**, 7.0×
+faster than CharLS on one thread.
+
+**Where dcmcodec does not win:** the near-lossless Fuji CR, a tie with
+CharLS (17.0 vs 16.8 ms, within run-to-run noise). The near-lossless path
+spends more time in run mode and in reconstruction, which needs a multiply
+(by `2·NEAR + 1`) and a clamp on the critical path; the cheap mask-based
+modulo of the lossless path does not apply to it. Two attempts to close the gap (branch-free reconstruction,
+inlining run mode) made no difference and were reverted.
+
+**Largest margin:** the 15-bit Philips CR (1.9×). It is noisy, so most
+samples are coded in regular mode, where the shorter dependency chain
+(below) matters most.
+
+## How it got there
+
+JPEG-LS decoding is one long serial dependency chain per sample: the left
+neighbour selects the context, the context gives the Golomb parameter `k`,
+`k` is needed to read the code, and the code gives the sample, which is the
+next sample's left neighbour. At about 25 cycles per sample the first
+version was bound by that chain's latency, not by throughput, so every
+gain came from taking work off the chain.
+
+| Version | Philips MR | Fuji CR |
+|---|---|---|
+| First version (correct, bit-exact with the T.87 conformance streams) | 12.2 ms | 24.0 ms |
+| + `k` from leading-zero counts instead of a loop; branch-free context update | 10.9 ms | 23.4 ms |
+| + neighbours carried in registers (the left one never goes through memory) | 9.3 ms | 20.0 ms |
+| + one quantizer table over the whole gradient range (no clamps) | 9.0 ms | 19.3 ms |
+| + conditional negation instead of multiplying by the context sign | 8.5 ms | 19.4 ms |
+| (tried: bit reader by value / `noalias` arguments, branch-free MED: no change, kept as cleaner) | 8.7 ms | 19.1 ms |
+| + `k` computed when a context is updated and stored in it; lossless modulo as a mask when RANGE = 2^P; no saturation in the Golomb fast path | **7.3 ms** | **15.6 ms** |
+
+(A/B timings, best of 3 runs, on a quieter machine than the first table;
+they are comparable with each other, not across tables.)
+
+## A finding about another decoder
+
+**libjpeg 9 reads `MAXVAL = 0` in an LSE segment literally.** CharLS and
+dcmcodec treat a 0 in any LSE field as "use the default"; libjpeg decodes
+such streams to garbage. dcmcodec's encoder therefore always writes the
+resolved values. Other decoder failures on the test set (DCMTK on 7-bit
+data; GDCM on custom thresholds and on fragmented frames; libjpeg on the
+HP colour transforms) are listed in `testdata/jpegls/README.md`.
+
+## What we can and can't claim
+
+**Can claim:** among dcmcodec, CharLS, DCMTK, GDCM, dicom-rs and libjpeg,
+dcmcodec is the fastest single-threaded JPEG-LS decoder on real lossless
+clinical images (MR, CR, US, CT), with byte-identical output, no `unsafe`
+code, and a decoder that rejects hostile input instead of crashing.
+
+**Can't claim (yet):**
+- **Near-lossless in general:** one near-lossless file was faster, one was
+  a tie.
+- **Other machines:** only an Apple M3 Pro was tested; no Linux x86 numbers.
+- **Other builds of CharLS:** we used Homebrew's bottle. A CharLS build with
+  `-march=native` or profile-guided optimisation might be faster.
+- **The encoder** is not optimised or benchmarked; it exists for round-trip
+  tests and is bit-exact with HP's reference encoder.
+
+## Reproduce
+
+```bash
+brew install dcmtk charls cmake
+python3 -m venv /tmp/jpegls-venv
+/tmp/jpegls-venv/bin/pip install pydicom numpy python-gdcm pylibjpeg pylibjpeg-libjpeg pylibjpeg-rle pyjpegls
+cargo build --release
+/tmp/jpegls-venv/bin/python -I bench/make_bench_data.py bench/data   # the synthetic CT
+PYTHON=/tmp/jpegls-venv/bin/python sh bench/make_jpegls_data.sh
+clang++ -std=c++17 -O3 -DNDEBUG bench/charls_bench.cpp -o bench/build/charls_bench \
+  -I/opt/homebrew/opt/charls/include -L/opt/homebrew/opt/charls/lib -lcharls
+clang++ -std=c++17 -O3 -DNDEBUG bench/dcmtk_bench.cpp -o bench/build/dcmtk_bench -I/opt/homebrew/include \
+  -L/opt/homebrew/lib -ldcmjpls -ldcmtkcharls -ldcmjpeg -lijg8 -lijg12 -lijg16 -ldcmimgle -ldcmdata -loflog -lofstd -lz
+/tmp/jpegls-venv/bin/python -I bench/compare_jpegls.py bench/data/jpegls/*.dcm
+```
 
 # JPEG Lossless (Process 14)
 
@@ -65,7 +190,7 @@ PYTHON=/tmp/dcmbench/bin/python sh bench/make_jpegll_data.sh
 clang -O3 bench/turbo_bench.c -o bench/build/turbo_bench \
   -I/opt/homebrew/opt/jpeg-turbo/include -L/opt/homebrew/opt/jpeg-turbo/lib -lturbojpeg
 clang++ -std=c++17 -O3 bench/dcmtk_bench.cpp -o bench/build/dcmtk_bench -I/opt/homebrew/include \
-  -L/opt/homebrew/lib -ldcmjpeg -lijg8 -lijg12 -lijg16 -ldcmimgle -ldcmdata -loflog -lofstd -lz
+  -L/opt/homebrew/lib -ldcmjpls -ldcmtkcharls -ldcmjpeg -lijg8 -lijg12 -lijg16 -ldcmimgle -ldcmdata -loflog -lofstd -lz
 /tmp/dcmbench/bin/pip install pylibjpeg-libjpeg
 /tmp/dcmbench/bin/python -I bench/compare_jpegll.py bench/data/jpegll/*.dcm
 ```
@@ -182,6 +307,6 @@ cargo build --release
 /tmp/dcmbench/bin/python -I bench/make_bench_data.py bench/data
 PYTHON=/tmp/dcmbench/bin/python sh bench/make_real_data.sh bench/data/real
 clang++ -std=c++17 -O3 -DNDEBUG bench/dcmtk_bench.cpp -o bench/build/dcmtk_bench \
-  -I/opt/homebrew/include -L/opt/homebrew/lib -ldcmjpeg -lijg8 -lijg12 -lijg16 -ldcmimgle -ldcmdata -loflog -lofstd -lz
+  -I/opt/homebrew/include -L/opt/homebrew/lib -ldcmjpls -ldcmtkcharls -ldcmjpeg -lijg8 -lijg12 -lijg16 -ldcmimgle -ldcmdata -loflog -lofstd -lz
 /tmp/dcmbench/bin/python -I bench/compare.py bench/data/real/*.dcm bench/data/*.dcm testdata/rtdose_rle.dcm
 ```

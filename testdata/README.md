@@ -8,3 +8,6 @@ Each `.raw` file is the same image decoded by **pydicom's own RLE decoder**,
 used as an independent oracle. Regenerate with:
 
     python3 -I scripts/make_reference.py testdata
+
+JPEG-LS samples, their sources, and how their expected output was agreed
+by independent decoders, are described in `jpegls/README.md`.

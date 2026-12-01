@@ -11,7 +11,8 @@ publish = false
 dcmcodec-core.workspace = true
 dcmcodec-rle.workspace = true
 dcmcodec-jpegll.workspace = true
+dcmcodec-jpegls.workspace = true
 dicom-object = "0.10"
 dicom-encoding = "0.10"
 dicom-dictionary-std = "0.10"
-dicom-transfer-syntax-registry = { version = "0.10", default-features = false, features = ["rle", "jpeg"] }
+dicom-transfer-syntax-registry = { version = "0.10", default-features = false, features = ["rle", "jpeg", "charls"] }

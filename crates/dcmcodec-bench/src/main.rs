@@ -1,4 +1,4 @@
-//! In-process comparison of Rust decoders (RLE and JPEG Lossless) on the
+//! In-process comparison of Rust decoders (RLE, JPEG Lossless, JPEG-LS) on the
 //! same file.
 //!
 //!   dcmcodec-bench <file.dcm> <iterations>
@@ -49,6 +49,8 @@ fn main() {
         .trim_end_matches(['\0', ' '])
         .to_string();
     let jpeg = uid != dcmcodec_rle::TRANSFER_SYNTAX_UID;
+    let jpegls = uid == dcmcodec_jpegls::TRANSFER_SYNTAX_UID_LOSSLESS
+        || uid == dcmcodec_jpegls::TRANSFER_SYNTAX_UID_NEAR_LOSSLESS;
     let fragments = obj
         .element(tags::PIXEL_DATA)
         .unwrap()
@@ -64,7 +66,9 @@ fn main() {
     let mut ours = vec![0u8; frame_size * fragments.len()];
     let t = median_ms(iterations, || {
         for (f, dst) in fragments.iter().zip(ours.chunks_exact_mut(frame_size)) {
-            if jpeg {
+            if jpegls {
+                dcmcodec_jpegls::decode_frame_into(f, &info, &Default::default(), dst).unwrap();
+            } else if jpeg {
                 dcmcodec_jpegll::decode_frame_into(f, &info, &Default::default(), dst).unwrap();
             } else {
                 dcmcodec_rle::decode_frame_into(f, &info, &Default::default(), dst).unwrap();

@@ -1,7 +1,8 @@
 //! `dcmcodec`: decode compressed DICOM files with memory-safe codecs.
 //!
-//! Supported transfer syntaxes: RLE Lossless, and JPEG Lossless Process 14
-//! (any predictor, and selection value 1).
+//! Supported transfer syntaxes: RLE Lossless, JPEG Lossless Process 14
+//! (any predictor, and selection value 1), and JPEG-LS (lossless and
+//! near-lossless).
 //!
 //! ```text
 //! dcmcodec info   <file.dcm>
@@ -26,7 +27,7 @@ usage:
   dcmcodec decode <file.dcm> -o <out.raw> [--planar] [--strict]
   dcmcodec bench  <file.dcm> [--iterations N] [--threads N]
 
-Supports RLE Lossless and JPEG Lossless (Process 14) files.
+Supports RLE Lossless, JPEG Lossless (Process 14) and JPEG-LS files.
 
 decode writes every frame, back to back, as raw little-endian samples
 (interleaved unless --planar is given). bench times decoding only (the file
@@ -88,6 +89,7 @@ fn run(args: &[String]) -> Result<()> {
 enum Codec {
     Rle,
     JpegLossless,
+    JpegLs,
 }
 
 impl Codec {
@@ -97,6 +99,8 @@ impl Codec {
             dcmcodec_jpegll::TRANSFER_SYNTAX_UID | dcmcodec_jpegll::TRANSFER_SYNTAX_UID_SV1 => {
                 Some(Codec::JpegLossless)
             }
+            dcmcodec_jpegls::TRANSFER_SYNTAX_UID_LOSSLESS
+            | dcmcodec_jpegls::TRANSFER_SYNTAX_UID_NEAR_LOSSLESS => Some(Codec::JpegLs),
             _ => None,
         }
     }
@@ -105,6 +109,7 @@ impl Codec {
         match self {
             Codec::Rle => "RLE Lossless",
             Codec::JpegLossless => "JPEG Lossless (Process 14)",
+            Codec::JpegLs => "JPEG-LS",
         }
     }
 
@@ -132,6 +137,14 @@ impl Codec {
                 };
                 dcmcodec_jpegll::decode_frame_into(input, info, &o, out)?
             }
+            Codec::JpegLs => {
+                let o = dcmcodec_jpegls::DecodeOptions {
+                    layout: options.layout,
+                    strict: options.strict,
+                    limits: Limits::default(),
+                };
+                dcmcodec_jpegls::decode_frame_into(input, info, &o, out)?
+            }
         }
         Ok(())
     }
@@ -154,7 +167,9 @@ fn load(path: &Path) -> Result<Image> {
         .trim_end_matches(['\0', ' '])
         .to_string();
     let codec = Codec::from_uid(&uid).ok_or_else(|| {
-        format!("transfer syntax {uid} is not supported (RLE Lossless or JPEG Lossless only)")
+        format!(
+            "transfer syntax {uid} is not supported (RLE Lossless, JPEG Lossless or JPEG-LS only)"
+        )
     })?;
 
     let frame = FrameInfo {
@@ -264,6 +279,17 @@ fn info(path: &Path) -> Result<()> {
         if let Some(first) = image.frames.first() {
             let h = dcmcodec_jpegll::read_header(first)?;
             println!("jpeg precision:    {} bits", h.precision);
+        }
+    }
+    if image.codec == Codec::JpegLs {
+        if let Some(first) = image.frames.first() {
+            let h = dcmcodec_jpegls::read_header(first)?;
+            println!("jpeg-ls precision: {} bits", h.precision);
+            println!("jpeg-ls NEAR:      {}", h.near);
+            println!("jpeg-ls interleave: {:?}", h.interleave);
+            if h.color_transform != dcmcodec_jpegls::ColorTransform::None {
+                println!("jpeg-ls transform: {:?}", h.color_transform);
+            }
         }
     }
     println!("compressed:        {compressed} bytes");

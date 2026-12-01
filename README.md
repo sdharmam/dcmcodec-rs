@@ -22,7 +22,7 @@ provide drop-in decoders where that class of bug cannot happen:
 |---|---|---|
 | RLE Lossless | 1.2.840.10008.1.2.5 | ✅ decode + encode |
 | JPEG Lossless, Process 14 (all 7 predictors) | 1.2.840.10008.1.2.4.57 / .70 | ✅ decode + encode |
-| JPEG-LS | 1.2.840.10008.1.2.4.80 / .81 | planned |
+| JPEG-LS, lossless and near-lossless (all interleave modes, LSE, HP colour transforms) | 1.2.840.10008.1.2.4.80 / .81 | ✅ decode + encode |
 | HTJ2K | 1.2.840.10008.1.2.4.201–203 | planned |
 | JPEG 2000 | 1.2.840.10008.1.2.4.90 / .91 | planned |
 
@@ -33,12 +33,14 @@ crates/
   dcmcodec-core   FrameInfo, Limits, shared errors (no_std)
   dcmcodec-rle    RLE Lossless decoder/encoder (no_std)
   dcmcodec-jpegll JPEG Lossless (Process 14) decoder/encoder (no_std)
+  dcmcodec-jpegls JPEG-LS (T.87) decoder/encoder (no_std)
   dcmcodec-cli    `dcmcodec` command-line tool (uses dicom-rs to read files)
   dcmcodec-bench  in-process timing against dicom-rs's decoders
 testdata/         RLE samples + pydicom-decoded reference output
 testdata/jpegll/  JPEG Lossless samples from 3 encoders + expected hashes
-scripts/          regenerate reference output and JPEG Lossless test data
-bench/            benchmarks vs DCMTK, GDCM, libjpeg-turbo, libjpeg,
+testdata/jpegls/  JPEG-LS samples from 3+ encoders, T.87 conformance streams
+scripts/          regenerate reference output and JPEG Lossless / JPEG-LS test data
+bench/            benchmarks vs DCMTK, GDCM, CharLS, libjpeg-turbo, libjpeg,
                   pylibjpeg-rle, dicom-rs and pydicom
 ```
 
@@ -62,7 +64,7 @@ target/release/dcmcodec bench  testdata/SC_rgb_rle_32bit_2frame.dcm --threads 8
 ```
 
 The CLI picks the codec from the file's transfer syntax, and handles JPEG
-frames split across several fragments (with or without a Basic Offset
+and JPEG-LS frames split across several fragments (with or without a Basic Offset
 Table).
 
 Each codec's `DecodeOptions` lets you choose:
@@ -88,18 +90,48 @@ cargo test --workspace
   libjpeg. The one exception is the point-transform file, which libjpeg
   decodes incorrectly; there the truth is taken from the uncompressed
   source image.
+- **Reference check, JPEG-LS:** 34 DICOM files from DCMTK, CharLS and
+  pydicom's samples (lossless and near-lossless, all three interleave
+  modes, custom LSE parameters, HP colour transforms, 2–16 bits, colour,
+  odd sizes, multi-frame, fragmented frames), plus 7 ITU-T T.87
+  conformance streams. All decode identically to CharLS and at least one
+  other independent decoder (DCMTK or libjpeg); the files where DCMTK,
+  libjpeg or GDCM fail are listed in `testdata/jpegls/README.md`. The
+  encoder reproduces the T.87 conformance streams bit for bit.
 - **Round trips:** RLE in every supported shape (8/16/32/64-bit, grayscale
   and RGB, both layouts, odd sizes). JPEG with every predictor, precisions
   2–16, grayscale and RGB, interleaved and per-component scans, and restart
-  intervals.
+  intervals. JPEG-LS at every precision 2–16, NEAR 0–20, all interleave
+  modes, custom presets, restart intervals and HP transforms.
 - **Hostile input:** truncated headers, wrong segment counts, offsets
   inside the header, past the end or out of order, truncation at every byte,
   forged huge sizes, and 20,000 randomly mutated RLE streams. For JPEG:
   malformed markers and tables, header/DICOM mismatches, other JPEG
-  processes, truncation at every byte, and 10,000 mutated streams. All of
+  processes, truncation at every byte, and 10,000 mutated streams. For
+  JPEG-LS: malformed markers and LSE segments, out-of-range preset
+  parameters, header mismatches, truncation at every byte, 12,000 mutated
+  streams and 3,000 streams of random entropy-coded data (run in debug
+  builds, where arithmetic overflow would panic). All of
   them return errors, with no panics or out-of-bounds access.
 
 ## Performance
+
+### JPEG-LS
+
+On a single thread, dcmcodec was the fastest of six JPEG-LS decoders on 7
+of 8 files, 1.17–1.9× faster than CharLS 2.4.5 (the library most DICOM
+toolkits use). On the eighth, a near-lossless CR, it tied with CharLS
+(17.0 vs 16.8 ms). Across all 8 files it was 1.15–2.4× faster than DCMTK
+and 1.06–2.3× faster than GDCM. Every decoder's output matched CharLS's.
+
+| Image | **dcmcodec** | CharLS (C++) | DCMTK (C++) | GDCM (C++) | dicom-rs |
+|---|---|---|---|---|---|
+| Philips MR 1024² | **7.26 ms** | 10.0 ms | 12.0 ms | 11.4 ms | 10.8 ms |
+| Philips CR 1841×1955 | **30.7 ms** | 58.5 ms | 74.7 ms | 71.9 ms | 57.8 ms |
+| Fuji CR 1760², near-lossless | 17.0 ms | **16.8 ms** | 19.5 ms | 18.0 ms | 19.8 ms |
+| 100-slice CT 512² | **221 ms** | 281 ms | 331 ms | 327 ms | 321 ms |
+
+With 8 threads, the 100-slice CT decodes in 40 ms.
 
 ### JPEG Lossless
 
@@ -136,8 +168,7 @@ With `--threads 8`, the 100-slice CT decodes in 3.5 ms.
 1. **Fuzzing in CI:** `cargo fuzz` targets per codec (the mutation test is
    a stand-in).
 2. **Wider benchmarks:** dcm4che, fo-dicom, Orthanc, and Linux x86 servers.
-3. **JPEG-LS** (the CharLS replacement): lossless and near-lossless.
-   **JPEG Lossless quirks:** opt-in workarounds for the known
+3. **JPEG Lossless quirks:** opt-in workarounds for the known
    "predictor 6" and "Cornell" encoder bugs that DCMTK supports.
 4. **HTJ2K decoder** with multithreaded code-block decoding: the speed
    win for browser viewers and AI pipelines.

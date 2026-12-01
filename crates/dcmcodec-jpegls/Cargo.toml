@@ -1,0 +1,13 @@
+[package]
+name = "dcmcodec-jpegls"
+description = "Memory-safe DICOM JPEG-LS (ITU-T T.87) decoder and encoder"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+dcmcodec-core.workspace = true
+
+[dev-dependencies]
+sha2 = "0.10"
