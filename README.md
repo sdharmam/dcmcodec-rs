@@ -273,4 +273,15 @@ With `--threads 8`, the 100-slice CT decodes in 3.5 ms.
 
 ## Licence
 
-MIT OR Apache-2.0. Test data: see `testdata/README.md`.
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+- MIT license ([LICENSE-MIT](LICENSE-MIT))
+
+at your option. Unless you explicitly state otherwise, any contribution you
+intentionally submit for inclusion in this work, as defined in the
+Apache-2.0 license, shall be dual licensed as above, without any additional
+terms or conditions.
+
+Test data comes from public sources under their own terms; see
+`testdata/README.md` and the READMEs in its subfolders.
