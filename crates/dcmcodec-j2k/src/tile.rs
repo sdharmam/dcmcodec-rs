@@ -683,7 +683,7 @@ impl Source<'_> {
         // SOP marker segment (6 bytes) in front of the packet, in the packet
         // data even when the headers are packed elsewhere.
         if self.sop && self.data[self.pos.min(self.data.len())..].starts_with(&[0xFF, 0x91]) {
-            self.pos += 6;
+            self.pos = (self.pos + 6).min(self.data.len());
         }
         let header_pos = if self.packed.is_some() {
             self.ppos

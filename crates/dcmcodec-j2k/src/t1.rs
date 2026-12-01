@@ -342,6 +342,43 @@ impl Mq {
         }
     }
 
+    /// Decodes one decision with branches: fastest when the decisions are
+    /// predictable (significance and cleanup passes).
+    #[inline(always)]
+    fn decode_p(&mut self, data: &[u8], ctx: &mut Contexts, cx: usize) -> u32 {
+        let slot = &mut ctx[cx & 31];
+        let st = STATES[*slot as usize];
+        let qe = st.qe;
+        self.a -= qe;
+        if (self.c >> 16) < qe {
+            let d = if self.a < qe {
+                *slot = st.next_mps;
+                st.mps
+            } else {
+                *slot = st.next_lps;
+                1 - st.mps
+            };
+            self.a = qe;
+            self.renorm(data);
+            d
+        } else {
+            self.c -= qe << 16;
+            if self.a & 0x8000 == 0 {
+                let d = if self.a < qe {
+                    *slot = st.next_lps;
+                    1 - st.mps
+                } else {
+                    *slot = st.next_mps;
+                    st.mps
+                };
+                self.renorm(data);
+                d
+            } else {
+                st.mps
+            }
+        }
+    }
+
     /// Decodes one decision. Written without data-dependent branches
     /// (other than fetching a new byte): the decisions of the refinement
     /// passes are close to random, so branches would mispredict.
@@ -518,10 +555,10 @@ impl Block<'_> {
                 let f = lane(b.flags[wi], k);
                 if f & SIG == 0 && f & NEIGHBOURS != 0 {
                     let cx = b.zc[(f & NEIGHBOURS) as usize] as usize;
-                    if m.decode(data, &mut b.ctx, cx) == 1 {
+                    if m.decode_p(data, &mut b.ctx, cx) == 1 {
                         let lut = SC[(f & 0xFFF) as usize];
                         let neg =
-                            m.decode(data, &mut b.ctx, (lut & 0x1F) as usize) ^ (lut >> 7) as u32;
+                            m.decode_p(data, &mut b.ctx, (lut & 0x1F) as usize) ^ (lut >> 7) as u32;
                         b.data[(y0 + k) * b.w + x] = oneplushalf;
                         b.set_significant(wi, k, neg != 0);
                     }
@@ -621,14 +658,14 @@ impl Block<'_> {
             let mut start = 0;
             if rows == 4 && v & lanes(NEIGHBOURS | SIG | VISIT) == 0 {
                 // Run-length mode.
-                if m.decode(data, &mut b.ctx, CTX_RL) == 0 {
+                if m.decode_p(data, &mut b.ctx, CTX_RL) == 0 {
                     return;
                 }
-                let hi = m.decode(data, &mut b.ctx, CTX_UNI);
-                let lo = m.decode(data, &mut b.ctx, CTX_UNI);
+                let hi = m.decode_p(data, &mut b.ctx, CTX_UNI);
+                let lo = m.decode_p(data, &mut b.ctx, CTX_UNI);
                 let k = ((hi << 1) | lo) as usize;
                 let lut = SC[(lane(v, k) & 0xFFF) as usize];
-                let neg = m.decode(data, &mut b.ctx, (lut & 0x1F) as usize) ^ (lut >> 7) as u32;
+                let neg = m.decode_p(data, &mut b.ctx, (lut & 0x1F) as usize) ^ (lut >> 7) as u32;
                 b.data[(y0 + k) * b.w + x] = oneplushalf;
                 b.set_significant(wi, k, neg != 0);
                 start = k + 1;
@@ -645,10 +682,10 @@ impl Block<'_> {
                 let f = lane(b.flags[wi], k);
                 if f & (SIG | VISIT) == 0 {
                     let cx = b.zc[(f & NEIGHBOURS) as usize] as usize;
-                    if m.decode(data, &mut b.ctx, cx) == 1 {
+                    if m.decode_p(data, &mut b.ctx, cx) == 1 {
                         let lut = SC[(f & 0xFFF) as usize];
                         let neg =
-                            m.decode(data, &mut b.ctx, (lut & 0x1F) as usize) ^ (lut >> 7) as u32;
+                            m.decode_p(data, &mut b.ctx, (lut & 0x1F) as usize) ^ (lut >> 7) as u32;
                         b.data[(y0 + k) * b.w + x] = oneplushalf;
                         b.set_significant(wi, k, neg != 0);
                     }
@@ -658,7 +695,7 @@ impl Block<'_> {
         });
         if segsym {
             for _ in 0..4 {
-                m.decode(data, &mut self.ctx, CTX_UNI);
+                m.decode_p(data, &mut self.ctx, CTX_UNI);
             }
         }
         *mq = m;
