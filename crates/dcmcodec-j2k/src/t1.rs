@@ -542,30 +542,40 @@ impl Block<'_> {
     fn sigprop_mq(&mut self, mq: &mut Mq, data: &[u8], plane: u32) {
         let oneplushalf = 3i32 << plane;
         let mut m = *mq;
-        self.columns(|b, wi, x, y0, rows| {
-            let v = b.flags[wi];
-            // Nothing to do unless some insignificant sample has a
-            // significant neighbour.
-            let sig = (v >> 12) & lanes(1);
-            let nb = (((v & lanes(NEIGHBOURS)) + lanes(NEIGHBOURS)) >> 8) & lanes(1);
-            if nb & !sig == 0 {
-                return;
-            }
-            for k in 0..rows {
-                let f = lane(b.flags[wi], k);
-                if f & SIG == 0 && f & NEIGHBOURS != 0 {
-                    let cx = b.zc[(f & NEIGHBOURS) as usize] as usize;
-                    if m.decode_p(data, &mut b.ctx, cx) == 1 {
-                        let lut = SC[(f & 0xFFF) as usize];
-                        let neg =
-                            m.decode_p(data, &mut b.ctx, (lut & 0x1F) as usize) ^ (lut >> 7) as u32;
-                        b.data[(y0 + k) * b.w + x] = oneplushalf;
-                        b.set_significant(wi, k, neg != 0);
+        let b = &mut *self;
+        let (w, h, row) = (b.w, b.h, b.row);
+        let mut y0 = 0;
+        let mut stripe = 1;
+        while y0 < h {
+            let rows = (h - y0).min(4);
+            for x in 0..w {
+                let wi = stripe * row + x + 1;
+                let v = b.flags[wi];
+                // Nothing to do unless some insignificant sample has a
+                // significant neighbour.
+                let sig = (v >> 12) & lanes(1);
+                let nb = (((v & lanes(NEIGHBOURS)) + lanes(NEIGHBOURS)) >> 8) & lanes(1);
+                if nb & !sig == 0 {
+                    continue;
+                }
+                for k in 0..rows {
+                    let f = lane(b.flags[wi], k);
+                    if f & SIG == 0 && f & NEIGHBOURS != 0 {
+                        let cx = b.zc[(f & NEIGHBOURS) as usize] as usize;
+                        if m.decode_p(data, &mut b.ctx, cx) == 1 {
+                            let lut = SC[(f & 0xFFF) as usize];
+                            let neg = m.decode_p(data, &mut b.ctx, (lut & 0x1F) as usize)
+                                ^ (lut >> 7) as u32;
+                            b.data[(y0 + k) * b.w + x] = oneplushalf;
+                            b.set_significant(wi, k, neg != 0);
+                        }
+                        b.flags[wi] |= (VISIT as u64) << (16 * k);
                     }
-                    b.flags[wi] |= (VISIT as u64) << (16 * k);
                 }
             }
-        });
+            y0 += 4;
+            stripe += 1;
+        }
         *mq = m;
     }
 
@@ -599,30 +609,40 @@ impl Block<'_> {
     fn magref_mq(&mut self, mq: &mut Mq, data: &[u8], plane: u32) {
         let half = 1i32 << plane;
         let mut m = *mq;
-        self.columns(|b, wi, x, y0, rows| {
-            let v = b.flags[wi];
-            if v & lanes(SIG) == 0 {
-                return;
-            }
-            for k in 0..rows {
-                let f = lane(v, k);
-                if f & (SIG | VISIT) == SIG {
-                    let cx = if f & REFINED != 0 {
-                        CTX_MAG + 2
-                    } else if f & NEIGHBOURS != 0 {
-                        CTX_MAG + 1
-                    } else {
-                        CTX_MAG
-                    };
-                    let bit = m.decode(data, &mut b.ctx, cx);
-                    let d = &mut b.data[(y0 + k) * b.w + x];
-                    *d += if bit == 1 { half } else { -half };
+        let b = &mut *self;
+        let (w, h, row) = (b.w, b.h, b.row);
+        let mut y0 = 0;
+        let mut stripe = 1;
+        while y0 < h {
+            let rows = (h - y0).min(4);
+            for x in 0..w {
+                let wi = stripe * row + x + 1;
+                let v = b.flags[wi];
+                if v & lanes(SIG) == 0 {
+                    continue;
                 }
+                for k in 0..rows {
+                    let f = lane(v, k);
+                    if f & (SIG | VISIT) == SIG {
+                        let cx = if f & REFINED != 0 {
+                            CTX_MAG + 2
+                        } else if f & NEIGHBOURS != 0 {
+                            CTX_MAG + 1
+                        } else {
+                            CTX_MAG
+                        };
+                        let bit = m.decode(data, &mut b.ctx, cx);
+                        let d = &mut b.data[(y0 + k) * b.w + x];
+                        *d += if bit == 1 { half } else { -half };
+                    }
+                }
+                // Every significant sample not visited in this plane is refined.
+                let refine = v & lanes(SIG) & !((v & lanes(VISIT)) >> 1);
+                b.flags[wi] = v | (refine << 2);
             }
-            // Every significant sample not visited in this plane is refined.
-            let refine = v & lanes(SIG) & !((v & lanes(VISIT)) >> 1);
-            b.flags[wi] = v | (refine << 2);
-        });
+            y0 += 4;
+            stripe += 1;
+        }
         *mq = m;
     }
 
@@ -653,46 +673,57 @@ impl Block<'_> {
     fn cleanup(&mut self, mq: &mut Mq, data: &[u8], plane: u32, segsym: bool) {
         let oneplushalf = 3i32 << plane;
         let mut m = *mq;
-        self.columns(|b, wi, x, y0, rows| {
-            let v = b.flags[wi];
-            let mut start = 0;
-            if rows == 4 && v & lanes(NEIGHBOURS | SIG | VISIT) == 0 {
-                // Run-length mode.
-                if m.decode_p(data, &mut b.ctx, CTX_RL) == 0 {
-                    return;
-                }
-                let hi = m.decode_p(data, &mut b.ctx, CTX_UNI);
-                let lo = m.decode_p(data, &mut b.ctx, CTX_UNI);
-                let k = ((hi << 1) | lo) as usize;
-                let lut = SC[(lane(v, k) & 0xFFF) as usize];
-                let neg = m.decode_p(data, &mut b.ctx, (lut & 0x1F) as usize) ^ (lut >> 7) as u32;
-                b.data[(y0 + k) * b.w + x] = oneplushalf;
-                b.set_significant(wi, k, neg != 0);
-                start = k + 1;
-            } else {
-                // Skip columns whose samples were all coded already.
-                let done = ((v >> 12) | (v >> 13)) & lanes(1);
-                let valid = lanes(1) >> (16 * (4 - rows));
-                if done & valid == valid {
-                    b.flags[wi] = v & !lanes(VISIT);
-                    return;
-                }
-            }
-            for k in start..rows {
-                let f = lane(b.flags[wi], k);
-                if f & (SIG | VISIT) == 0 {
-                    let cx = b.zc[(f & NEIGHBOURS) as usize] as usize;
-                    if m.decode_p(data, &mut b.ctx, cx) == 1 {
-                        let lut = SC[(f & 0xFFF) as usize];
-                        let neg =
-                            m.decode_p(data, &mut b.ctx, (lut & 0x1F) as usize) ^ (lut >> 7) as u32;
-                        b.data[(y0 + k) * b.w + x] = oneplushalf;
-                        b.set_significant(wi, k, neg != 0);
+        let b = &mut *self;
+        let (w, h, row) = (b.w, b.h, b.row);
+        let mut y0 = 0;
+        let mut stripe = 1;
+        while y0 < h {
+            let rows = (h - y0).min(4);
+            for x in 0..w {
+                let wi = stripe * row + x + 1;
+                let v = b.flags[wi];
+                let mut start = 0;
+                if rows == 4 && v & lanes(NEIGHBOURS | SIG | VISIT) == 0 {
+                    // Run-length mode.
+                    if m.decode_p(data, &mut b.ctx, CTX_RL) == 0 {
+                        continue;
+                    }
+                    let hi = m.decode_p(data, &mut b.ctx, CTX_UNI);
+                    let lo = m.decode_p(data, &mut b.ctx, CTX_UNI);
+                    let k = ((hi << 1) | lo) as usize;
+                    let lut = SC[(lane(v, k) & 0xFFF) as usize];
+                    let neg =
+                        m.decode_p(data, &mut b.ctx, (lut & 0x1F) as usize) ^ (lut >> 7) as u32;
+                    b.data[(y0 + k) * b.w + x] = oneplushalf;
+                    b.set_significant(wi, k, neg != 0);
+                    start = k + 1;
+                } else {
+                    // Skip columns whose samples were all coded already.
+                    let done = ((v >> 12) | (v >> 13)) & lanes(1);
+                    let valid = lanes(1) >> (16 * (4 - rows));
+                    if done & valid == valid {
+                        b.flags[wi] = v & !lanes(VISIT);
+                        continue;
                     }
                 }
+                for k in start..rows {
+                    let f = lane(b.flags[wi], k);
+                    if f & (SIG | VISIT) == 0 {
+                        let cx = b.zc[(f & NEIGHBOURS) as usize] as usize;
+                        if m.decode_p(data, &mut b.ctx, cx) == 1 {
+                            let lut = SC[(f & 0xFFF) as usize];
+                            let neg = m.decode_p(data, &mut b.ctx, (lut & 0x1F) as usize)
+                                ^ (lut >> 7) as u32;
+                            b.data[(y0 + k) * b.w + x] = oneplushalf;
+                            b.set_significant(wi, k, neg != 0);
+                        }
+                    }
+                }
+                b.flags[wi] &= !lanes(VISIT);
             }
-            b.flags[wi] &= !lanes(VISIT);
-        });
+            y0 += 4;
+            stripe += 1;
+        }
         if segsym {
             for _ in 0..4 {
                 m.decode_p(data, &mut self.ctx, CTX_UNI);
