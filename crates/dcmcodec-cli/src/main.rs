@@ -1,8 +1,8 @@
 //! `dcmcodec`: decode compressed DICOM files with memory-safe codecs.
 //!
 //! Supported transfer syntaxes: RLE Lossless, JPEG Lossless Process 14
-//! (any predictor, and selection value 1), and JPEG-LS (lossless and
-//! near-lossless).
+//! (any predictor, and selection value 1), JPEG-LS (lossless and
+//! near-lossless), and JPEG 2000 / HTJ2K (lossless and lossy).
 //!
 //! ```text
 //! dcmcodec info   <file.dcm>
@@ -27,7 +27,8 @@ usage:
   dcmcodec decode <file.dcm> -o <out.raw> [--planar] [--strict]
   dcmcodec bench  <file.dcm> [--iterations N] [--threads N]
 
-Supports RLE Lossless, JPEG Lossless (Process 14) and JPEG-LS files.
+Supports RLE Lossless, JPEG Lossless (Process 14), JPEG-LS, JPEG 2000 and HTJ2K
+files.
 
 decode writes every frame, back to back, as raw little-endian samples
 (interleaved unless --planar is given). bench times decoding only (the file
@@ -90,6 +91,7 @@ enum Codec {
     Rle,
     JpegLossless,
     JpegLs,
+    Jpeg2000,
 }
 
 impl Codec {
@@ -101,6 +103,7 @@ impl Codec {
             }
             dcmcodec_jpegls::TRANSFER_SYNTAX_UID_LOSSLESS
             | dcmcodec_jpegls::TRANSFER_SYNTAX_UID_NEAR_LOSSLESS => Some(Codec::JpegLs),
+            uid if dcmcodec_j2k::TRANSFER_SYNTAX_UIDS.contains(&uid) => Some(Codec::Jpeg2000),
             _ => None,
         }
     }
@@ -110,6 +113,7 @@ impl Codec {
             Codec::Rle => "RLE Lossless",
             Codec::JpegLossless => "JPEG Lossless (Process 14)",
             Codec::JpegLs => "JPEG-LS",
+            Codec::Jpeg2000 => "JPEG 2000",
         }
     }
 
@@ -145,6 +149,14 @@ impl Codec {
                 };
                 dcmcodec_jpegls::decode_frame_into(input, info, &o, out)?
             }
+            Codec::Jpeg2000 => {
+                let o = dcmcodec_j2k::DecodeOptions {
+                    layout: options.layout,
+                    strict: options.strict,
+                    ..Default::default()
+                };
+                dcmcodec_j2k::decode_frame_into(input, info, &o, out)?
+            }
         }
         Ok(())
     }
@@ -168,7 +180,7 @@ fn load(path: &Path) -> Result<Image> {
         .to_string();
     let codec = Codec::from_uid(&uid).ok_or_else(|| {
         format!(
-            "transfer syntax {uid} is not supported (RLE Lossless, JPEG Lossless or JPEG-LS only)"
+            "transfer syntax {uid} is not supported (RLE Lossless, JPEG Lossless, JPEG-LS, JPEG 2000 or HTJ2K only)"
         )
     })?;
 
@@ -235,9 +247,15 @@ fn split_frames(
             position += 8 + fragment.len() as u64;
         }
     } else {
-        // No usable offset table: each frame starts with a JPEG SOI marker.
+        // No usable offset table: each frame starts with a JPEG SOI marker
+        // (or a JPEG 2000 SOC marker).
+        let start: &[u8] = if codec == Codec::Jpeg2000 {
+            &[0xFF, 0x4F]
+        } else {
+            &[0xFF, 0xD8]
+        };
         for fragment in fragments {
-            if fragment.starts_with(&[0xFF, 0xD8]) || grouped.is_empty() {
+            if fragment.starts_with(start) || grouped.is_empty() {
                 grouped.push(Vec::new());
             }
             grouped
@@ -290,6 +308,29 @@ fn info(path: &Path) -> Result<()> {
             if h.color_transform != dcmcodec_jpegls::ColorTransform::None {
                 println!("jpeg-ls transform: {:?}", h.color_transform);
             }
+        }
+    }
+    if image.codec == Codec::Jpeg2000 {
+        if let Some(first) = image.frames.first() {
+            let h = dcmcodec_j2k::read_header(first)?;
+            let coder = if h.high_throughput { "HT" } else { "classic" };
+            let wavelet = if h.reversible {
+                "5/3 reversible"
+            } else {
+                "9/7 irreversible"
+            };
+            println!(
+                "j2k precision:     {} bits{}",
+                h.precision,
+                if h.signed { " signed" } else { "" }
+            );
+            println!("j2k block coder:   {coder}");
+            println!(
+                "j2k wavelet:       {wavelet}, {} levels",
+                h.decomposition_levels
+            );
+            println!("j2k layers:        {} ({:?})", h.layers, h.progression);
+            println!("j2k tiles:         {}", h.tiles);
         }
     }
     println!("compressed:        {compressed} bytes");
