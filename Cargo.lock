@@ -160,6 +160,14 @@ name = "dcmcodec-core"
 version = "0.1.0"
 
 [[package]]
+name = "dcmcodec-j2k"
+version = "0.1.0"
+dependencies = [
+ "dcmcodec-core",
+ "sha2",
+]
+
+[[package]]
 name = "dcmcodec-jpegll"
 version = "0.1.0"
 dependencies = [
