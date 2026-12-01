@@ -22,9 +22,24 @@ pub(crate) trait Sample: Copy + Default + Send + Sync + 'static {
     /// Clamps to `0..=MAX`.
     fn clamp(v: i32) -> Self;
     fn get(self) -> i32;
+    /// libjpeg's YCbCr to RGB conversion of one row.
+    fn ycc_row(
+        y: &[Self],
+        cb: &[Self],
+        cr: &[Self],
+        r: &mut [Self],
+        g: &mut [Self],
+        b: &mut [Self],
+    ) {
+        crate::output::ycc_row_generic(y, cb, cr, r, g, b)
+    }
 }
 
 impl Sample for u8 {
+    #[inline(always)]
+    fn ycc_row(y: &[u8], cb: &[u8], cr: &[u8], r: &mut [u8], g: &mut [u8], b: &mut [u8]) {
+        crate::output::ycc_row_u8(y, cb, cr, r, g, b)
+    }
     const PASS1_BITS: u32 = 2;
     const MAX: i32 = 255;
     #[inline(always)]

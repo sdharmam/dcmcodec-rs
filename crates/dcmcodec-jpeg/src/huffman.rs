@@ -4,9 +4,11 @@
 use crate::bits::BitReader;
 use crate::JpegError;
 
-/// Bits indexed by the lookup tables.
-pub(crate) const FAST_BITS: u32 = 10;
-const FAST_SIZE: usize = 1 << FAST_BITS;
+/// Lookup table sizes: 11 bits for 8-bit images, 12 for 12-bit ones, whose
+/// longer extra-bit fields would otherwise miss the combined lookup more
+/// often (measured fastest for each).
+pub(crate) const FAST_8BIT: usize = 1 << 11;
+pub(crate) const FAST_12BIT: usize = 1 << 12;
 
 /// Run value that ends a block: `k + EOB_RUN` is past the last coefficient.
 pub(crate) const EOB_RUN: u32 = 64;
@@ -22,16 +24,16 @@ pub(crate) enum Class {
 
 /// A validated, decode-ready Huffman table.
 #[derive(Clone)]
-pub(crate) struct HuffmanTable {
+pub(crate) struct HuffmanTable<const N: usize> {
     class: Class,
-    /// Indexed by the next [`FAST_BITS`] bits. When a code and its extra
+    /// Indexed by the next `bits` bits. When a code and its extra
     /// bits fit, `(value << 16) | (run << 8) | total bits`, with the value
     /// already sign-extended. For AC end-of-block the run is [`EOB_RUN`]
     /// and for ZRL 15, both with value 0. 0 means "use the slow path".
-    fast: [i32; FAST_SIZE],
-    /// Indexed by the next [`FAST_BITS`] bits: `(code length << 8) | symbol`
-    /// for codes up to [`FAST_BITS`] long, otherwise 0.
-    lookup: [u16; FAST_SIZE],
+    fast: [i32; N],
+    /// Indexed by the next `bits` bits: `(code length << 8) | symbol` for
+    /// codes up to `bits` long, otherwise 0.
+    lookup: [u16; N],
     /// Largest code of each length (index = length), or -1.
     max_code: [i32; 17],
     /// `symbol index - code` for the codes of each length.
@@ -40,9 +42,13 @@ pub(crate) struct HuffmanTable {
     count: usize,
 }
 
-impl HuffmanTable {
+impl<const N: usize> HuffmanTable<N> {
+    /// Bits indexed by `fast` and `lookup`.
+    const BITS: u32 = N.trailing_zeros();
+
     /// Builds a table from a DHT segment's 16 code-length counts and symbols.
     pub fn new(class: Class, counts: &[u8; 16], symbols: &[u8]) -> Result<Self, JpegError> {
+        let bits = Self::BITS;
         let total: usize = counts.iter().map(|&c| c as usize).sum();
         if total > 256 || symbols.len() != total {
             return Err(JpegError::InvalidHuffmanTable);
@@ -55,8 +61,8 @@ impl HuffmanTable {
 
         let mut table = HuffmanTable {
             class,
-            fast: [0; FAST_SIZE],
-            lookup: [0; FAST_SIZE],
+            fast: [0; N],
+            lookup: [0; N],
             max_code: [-1; 17],
             value_offset: [0; 17],
             values: [0; 256],
@@ -75,8 +81,8 @@ impl HuffmanTable {
                     if code >= 1 << length {
                         return Err(JpegError::InvalidHuffmanTable);
                     }
-                    if length <= FAST_BITS {
-                        let shift = FAST_BITS - length;
+                    if length <= bits {
+                        let shift = bits - length;
                         let first = (code << shift) as usize;
                         let entry = ((length as u16) << 8) | symbols[index] as u16;
                         table.lookup[first..first + (1 << shift)].fill(entry);
@@ -106,10 +112,10 @@ impl HuffmanTable {
                 *slot = ((run << 8) | length) as i32;
                 continue;
             }
-            if length + size > FAST_BITS {
+            if length + size > bits {
                 continue;
             }
-            let extra = (i as u32 >> (FAST_BITS - length - size)) & ((1 << size) - 1);
+            let extra = (i as u32 >> (bits - length - size)) & ((1 << size) - 1);
             let value = extend(extra, size);
             *slot = (value << 16) | ((run << 8) | (length + size)) as i32;
         }
@@ -120,7 +126,7 @@ impl HuffmanTable {
     /// [`BitReader::fill`]); see [`HuffmanTable::fast`].
     #[inline(always)]
     pub fn fast_entry(&self, reader: &BitReader) -> i32 {
-        self.fast[reader.peek_filled(FAST_BITS) as usize]
+        self.fast[reader.peek_filled(Self::BITS) as usize]
     }
 
     /// Decodes one coefficient the slow way, for codes the combined lookup
@@ -148,13 +154,13 @@ impl HuffmanTable {
     }
 
     fn decode_symbol(&self, reader: &mut BitReader) -> Result<u8, JpegError> {
-        let entry = self.lookup[reader.peek(FAST_BITS) as usize];
+        let entry = self.lookup[reader.peek(Self::BITS) as usize];
         if entry != 0 {
             reader.consume((entry >> 8) as u32);
             return Ok(entry as u8);
         }
         let bits = reader.peek(16) as i32;
-        for length in FAST_BITS + 1..=16 {
+        for length in Self::BITS + 1..=16 {
             let code = bits >> (16 - length);
             if code <= self.max_code[length as usize] {
                 reader.consume(length);
@@ -189,11 +195,12 @@ mod tests {
     fn rejects_bad_tables() {
         let mut counts = [0u8; 16];
         counts[0] = 3; // three 1-bit codes cannot exist
-        assert!(HuffmanTable::new(Class::Ac, &counts, &[0, 1, 2]).is_err());
+        assert!(HuffmanTable::<FAST_8BIT>::new(Class::Ac, &counts, &[0, 1, 2]).is_err());
         counts[0] = 1;
-        assert!(HuffmanTable::new(Class::Dc, &counts, &[16]).is_err()); // DC category > 15
-        assert!(HuffmanTable::new(Class::Ac, &counts, &[0x16]).is_ok());
-        assert!(HuffmanTable::new(Class::Ac, &counts, &[0, 1]).is_err()); // count mismatch
+        assert!(HuffmanTable::<FAST_8BIT>::new(Class::Dc, &counts, &[16]).is_err()); // DC category > 15
+        assert!(HuffmanTable::<FAST_8BIT>::new(Class::Ac, &counts, &[0x16]).is_ok());
+        assert!(HuffmanTable::<FAST_8BIT>::new(Class::Ac, &counts, &[0, 1]).is_err());
+        // count mismatch
     }
 
     #[test]
@@ -204,7 +211,7 @@ mod tests {
         counts[0] = 1;
         counts[1] = 1;
         counts[11] = 1;
-        let t = HuffmanTable::new(Class::Ac, &counts, &[0x01, 0x00, 0x2A]).unwrap();
+        let t = HuffmanTable::<1024>::new(Class::Ac, &counts, &[0x01, 0x00, 0x2A]).unwrap();
         // 0 1 | 0 0 | 10 | 110000000000 1111111111 | ...
         let data = [
             0b0100_1011,

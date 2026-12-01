@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 use dcmcodec_core::{FrameError, FrameInfo, Limits, PlanarConfiguration};
 
 use crate::bits::{find_marker, BitReader};
-use crate::huffman::{Class, HuffmanTable};
+use crate::huffman::{Class, HuffmanTable, FAST_12BIT, FAST_8BIT};
 use crate::idct::{idct_block, Sample};
 use crate::output::{write_output, Plane};
 use crate::JpegError;
@@ -234,9 +234,9 @@ fn decode_checked(
     out: &mut [u8],
 ) -> Result<(), JpegError> {
     if header.precision == 8 {
-        decode::<u8>(input, info, options, out)
+        decode::<u8, FAST_8BIT>(input, info, options, out)
     } else {
-        decode::<u16>(input, info, options, out)
+        decode::<u16, FAST_12BIT>(input, info, options, out)
     }
 }
 
@@ -272,31 +272,31 @@ fn check_header(header: &Header, info: &FrameInfo) -> Result<(), JpegError> {
 }
 
 /// Tables defined so far.
-struct Tables {
-    dc: [Option<HuffmanTable>; 4],
-    ac: [Option<HuffmanTable>; 4],
+struct Tables<const N: usize> {
+    dc: [Option<HuffmanTable<N>>; 4],
+    ac: [Option<HuffmanTable<N>>; 4],
     /// Quantisation tables in natural order.
     quant: [Option<[i32; 64]>; 4],
 }
 
 /// Decoder state carried from marker to marker.
-struct State<S: Sample> {
+struct State<S: Sample, const N: usize> {
     frame: Option<Frame>,
-    tables: Tables,
+    tables: Tables<N>,
     restart_interval: u16,
     markers: Markers,
     planes: Vec<Plane<S>>,
     decoded: [bool; MAX_COMPONENTS],
 }
 
-fn decode<S: Sample>(
+fn decode<S: Sample, const N: usize>(
     input: &[u8],
     info: &FrameInfo,
     options: &DecodeOptions,
     out: &mut [u8],
 ) -> Result<(), JpegError> {
     let mut parser = Parser::new(input)?;
-    let mut st = State::<S> {
+    let mut st = State::<S, N> {
         frame: None,
         tables: Tables {
             dc: [None, None, None, None],
@@ -563,10 +563,10 @@ fn parse_sof(marker: u8, s: &[u8], strict: bool) -> Result<Frame, JpegError> {
     })
 }
 
-fn parse_dht(
+fn parse_dht<const N: usize>(
     mut s: &[u8],
-    dc: &mut [Option<HuffmanTable>; 4],
-    ac: &mut [Option<HuffmanTable>; 4],
+    dc: &mut [Option<HuffmanTable<N>>; 4],
+    ac: &mut [Option<HuffmanTable<N>>; 4],
 ) -> Result<(), JpegError> {
     if s.is_empty() {
         return Err(JpegError::InvalidSegment("empty DHT"));
@@ -656,10 +656,10 @@ struct Scan {
     count: usize,
 }
 
-fn parse_sos(
+fn parse_sos<const N: usize>(
     s: &[u8],
     frame: &Frame,
-    st: &Tables,
+    st: &Tables<N>,
     decoded: &[bool; MAX_COMPONENTS],
     strict: bool,
 ) -> Result<Scan, JpegError> {
@@ -712,26 +712,26 @@ fn parse_sos(
 }
 
 /// Per-component state of a scan, with the tables resolved.
-struct BlockCoder<'t> {
-    dc: &'t HuffmanTable,
-    ac: &'t HuffmanTable,
+struct BlockCoder<'t, const N: usize> {
+    dc: &'t HuffmanTable<N>,
+    ac: &'t HuffmanTable<N>,
     quant: [i32; 64],
     pred: i32,
 }
 
 #[allow(clippy::too_many_arguments)]
-fn decode_scan<S: Sample>(
+fn decode_scan<S: Sample, const N: usize>(
     input: &[u8],
     start: usize,
     frame: &Frame,
     scan: &Scan,
-    st: &Tables,
+    st: &Tables<N>,
     restart_interval: u16,
     planes: &mut [Plane<S>],
     options: &DecodeOptions,
 ) -> Result<usize, JpegError> {
     let n = scan.count;
-    let mut coders: Vec<BlockCoder> = Vec::with_capacity(n);
+    let mut coders: Vec<BlockCoder<N>> = Vec::with_capacity(n);
     for sc in &scan.components[..n] {
         let comp = &frame.components[sc.index];
         // Presence was checked when the scan header was parsed.
@@ -754,7 +754,7 @@ fn decode_scan<S: Sample>(
     let mut coef = [0i32; 64];
 
     // Restart handling before an MCU; returns false if the scan is done.
-    let mut before_mcu = |reader: &mut BitReader, coders: &mut [BlockCoder]| {
+    let mut before_mcu = |reader: &mut BitReader, coders: &mut [BlockCoder<N>]| {
         if restart == 0 {
             return Ok(());
         }
@@ -831,9 +831,9 @@ fn clear(coef: &mut [i32; 64], last: usize) {
 /// order, all zero on entry). Returns the zigzag index of the last
 /// non-zero coefficient.
 #[inline(always)]
-fn decode_block(
+fn decode_block<const N: usize>(
     reader_ref: &mut BitReader<'_>,
-    coder: &mut BlockCoder,
+    coder: &mut BlockCoder<N>,
     coef: &mut [i32; 64],
 ) -> Result<usize, JpegError> {
     // Work on a local copy so the bit buffer stays in registers.

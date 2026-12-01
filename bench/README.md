@@ -1,9 +1,10 @@
 # Benchmarks
 
 - [JPEG baseline/extended](#jpeg-baselineextended): dcmcodec was fastest
-  of 6 decoders on all 8 files, 1.10–1.40× faster than libjpeg-turbo 3.2
-  (with NEON) on one thread, with bit-identical output. When asked for RGB,
-  it ties libjpeg-turbo on 4:2:2 and is 7% slower on 4:4:4.
+  of 6 decoders on 7 of 8 files, 1.15–1.49× faster than libjpeg-turbo 3.2
+  (with NEON) on one thread, and tied with it on the eighth (8-bit Fuji
+  CR), with bit-identical output. Converting to RGB it is also faster than
+  libjpeg-turbo's NEON RGB path (1.05×).
 - [JPEG-LS](#jpeg-ls): dcmcodec was fastest of 6 decoders on 7 of 8 files,
   1.17–1.9× faster than CharLS 2.4.5, and tied with CharLS on the eighth.
 - [JPEG Lossless](#jpeg-lossless-process-14): dcmcodec was fastest of 6
@@ -14,8 +15,10 @@
 # JPEG baseline/extended
 
 Measured 2026-12-01 on an Apple M3 Pro, release builds, one run of every
-decoder per file, file by file. The load average was 4.8 at the start and
-3.9 at the end.
+decoder per file, file by file; each file started only once the 1-minute
+load average was below 4.5 (it stayed between 4.4 and 4.9). Two earlier
+full runs, during which security agents pushed the load to 8–10, were
+discarded.
 
 **Files:** the real WG-04 clinical images (Philips MR and CR, Fuji CR, GE
 ultrasound) and the synthetic 100-slice CT, encoded by DCMTK's `dcmcjpeg`:
@@ -52,44 +55,54 @@ failed the criterion.
 
 | File | **dcmcodec** | libjpeg-turbo 3.2 (C, NEON) | DCMTK (C++) | GDCM (C++) | dicom-rs (Rust) | libjpeg 9 (C++) |
 |---|---|---|---|---|---|---|
-| Philips MR 1024², 8-bit baseline | **1.27 ms** | 1.40 ms | 3.42 ms | 2.83 ms | 2.66 ms | 6.01 ms |
-| Philips MR 1024², 12-bit | **3.00 ms** | 3.94 ms | 6.48 ms | 6.05 ms | unsupported | 11.6 ms |
-| Philips CR 1841×1955, 12-bit | **11.6 ms** | 14.7 ms | 25.4 ms | 21.7 ms | unsupported | 40.4 ms |
-| Fuji CR 1760², 8-bit baseline | **1.65 ms** | 1.82 ms | 4.41 ms | 3.49 ms | 1.94 ms | 10.8 ms |
-| Fuji CR 1760², 12-bit | **5.23 ms** | 7.31 ms | 11.8 ms | 9.57 ms | unsupported | (21.8 ms) |
-| GE ultrasound 640×480, 4:2:2 | **0.55 ms** | 0.74 ms | 1.77 ms → RGB | 1.61 ms | (2.10 ms) | (3.52 ms) |
-| GE ultrasound 640×480, 4:4:4 | **0.62 ms** | 0.82 ms | 1.80 ms → RGB | 1.82 ms | (2.05 ms) | 3.75 ms |
-| 100-slice CT 512², 12-bit | **80.5 ms** | 105.8 ms | 177.3 ms | 155.1 ms | unsupported | 290.8 ms |
-| *dcmcodec vs libjpeg-turbo* | | *1.10–1.40× faster* | | | | |
+| Philips MR 1024², 8-bit baseline | **1.26 ms** | 1.45 ms | 3.54 ms | 3.25 ms | 1.62 ms | 6.17 ms |
+| Philips MR 1024², 12-bit | **2.75 ms** | 3.95 ms | 6.79 ms | 6.13 ms | unsupported | 11.9 ms |
+| Philips CR 1841×1955, 12-bit | **10.7 ms** | 15.1 ms | 31.5 ms | 22.3 ms | unsupported | 41.2 ms |
+| Fuji CR 1760², 8-bit baseline | 1.89 ms | **1.88 ms** | 4.61 ms | 3.18 ms | 2.03 ms | 11.4 ms |
+| Fuji CR 1760², 12-bit | **5.22 ms** | 7.76 ms | 12.3 ms | 9.87 ms | unsupported | (22.5 ms) |
+| GE ultrasound 640×480, 4:2:2 | **0.54 ms** | 0.75 ms | 2.16 ms → RGB | 1.50 ms | (2.10 ms) | (3.46 ms) |
+| GE ultrasound 640×480, 4:4:4 | **0.63 ms** | 0.83 ms | 1.82 ms → RGB | 1.71 ms | (2.11 ms) | 3.74 ms |
+| 100-slice CT 512², 12-bit | **74.5 ms** | 106.2 ms | 175.2 ms | 151.6 ms | unsupported | 294.4 ms |
+| *dcmcodec vs libjpeg-turbo* | | *1.00–1.49× faster* | | | | |
 
-With 8 threads (frame-level), the 100-slice CT decodes in **15.3 ms**,
-6.9× faster than libjpeg-turbo on one thread.
+With 8 threads (frame-level), the 100-slice CT decodes in **14.6 ms**,
+7.3× faster than libjpeg-turbo on one thread.
 
 **Converting to RGB** (the ultrasound files):
 
 | File | **dcmcodec `--rgb`** | libjpeg-turbo → RGB | DCMTK → RGB |
 |---|---|---|---|
-| GE ultrasound, 4:2:2 | 0.66 ms | 0.66 ms | 1.77 ms |
-| GE ultrasound, 4:4:4 | 0.78 ms | **0.73 ms** | 1.80 ms |
+| GE ultrasound, 4:2:2 | **0.61 ms** | 0.64 ms | 2.16 ms |
+| GE ultrasound, 4:4:4 | **0.70 ms** | 0.74 ms | 1.82 ms |
 
 ## Where it wins and where it doesn't
 
-- **12-bit: 1.27–1.40×.** libjpeg-turbo has no SIMD code for 12-bit data,
+- **12-bit: 1.41–1.49×.** libjpeg-turbo has no SIMD code for 12-bit data,
   so it runs its scalar C IDCT; dcmcodec's IDCT is written over eight lanes
   and the compiler vectorises it, and its Huffman decoder reads a code
-  *and* its extra bits in one table lookup.
-- **8-bit grayscale: 1.10×.** Here libjpeg-turbo runs hand-written NEON
-  (IDCT, sample conversion). dcmcodec's smaller margin comes from the
-  Huffman decoder and from its IDCT shortcuts, which are exact: a DC-only
-  block is a single shift, and a block whose coefficients all sit in the
-  top-left 4×4 corner skips half the multiplies.
-- **Colour, stored components: 1.31–1.35×.** libjpeg-turbo's "no colour
+  *and* its extra bits in one 12-bit table lookup.
+- **8-bit grayscale: 1.15× on the MR, a tie on the Fuji CR.** Here
+  libjpeg-turbo runs hand-written NEON (IDCT, sample conversion), and this
+  is where safe Rust comes closest to losing. On the Fuji CR the margin
+  moved between 0% and 10% across runs at the same load; an A/B of the two
+  dcmcodec builds showed no regression, so we report it as a tie.
+  dcmcodec's edge comes from the Huffman decoder and from exact IDCT
+  shortcuts: a DC-only block is a single shift, and a block whose
+  coefficients all sit in the top-left 4×4 corner skips half the
+  multiplies.
+- **Colour, stored components: 1.33–1.39×.** libjpeg-turbo's "no colour
   conversion" path is plain C (`null_convert`); its RGB path is NEON. That
   is why libjpeg-turbo is faster when asked for RGB than for the stored
   components.
-- **Colour, RGB: a tie on 4:2:2, 7% slower on 4:4:4.** This is the one
-  place hand-written NEON still wins: libjpeg-turbo's colour conversion and
-  interleaving are NEON, dcmcodec's are compiler-vectorised safe Rust.
+- **Colour, RGB: 1.05×.** libjpeg-turbo's colour conversion is
+  hand-written NEON in 16-bit lanes. dcmcodec's first version did it in
+  32-bit lanes and lost (7% slower on 4:4:4). It now splits each of
+  libjpeg's 16.16 fixed-point constants into a whole part and a fraction
+  (91881 = 65536 + 26345, so `(91881·x + 2¹⁵) >> 16` is
+  `x + ((26345·x + 2¹⁵) >> 16)`), which keeps every intermediate in 16
+  bits. The compiler then vectorises it eight pixels at a time, with
+  results equal to libjpeg's formula for every Cb/Cr pair (a unit test
+  checks all 65,536).
 
 ## How it got there
 
@@ -99,14 +112,19 @@ With 8 threads (frame-level), the 100-slice CT decodes in **15.3 ms**,
 | + output loops the compiler can vectorise (`chunks_exact`, no per-sample closures) | 1.60 ms | 0.74 ms | 1.12 ms |
 | + upsampling over `windows(3)` into a buffer wide enough for whole rows | — | 0.55 ms | 1.03 ms |
 | + colour conversion in its own non-inlined function (it vectorises there) | — | — | 0.66 ms |
+| + 11-bit combined Huffman lookup (12-bit for 12-bit images; 10 before) | ≈ −3% | 0.51 ms | 0.65 ms |
+| + 8-bit colour conversion in 16-bit lanes (exact, see above) | — | — | 0.59 ms |
+| (tried: 12-bit lookups for 8-bit images too. 3–5% slower on 8-bit, kept for 12-bit only, where it is 10% faster.) | | | |
+| (tried: conversion and interleave fused in fixed 16-pixel chunks. 4% slower, reverted.) | | | |
+| (tried: heap-allocated lookup tables sized per precision. Bounds checks made 8-bit 10% slower; const-generic arrays instead.) | | | |
 | (tried: IDCT as whole-array operations, and a row-major store. 1.3–1.7× slower, reverted.) | 2.77 ms | | |
 | (tried: moving the row helpers out of line. 5% slower, reverted.) | | 0.57 ms | |
 
 Optimisations already in the first version: a 64-bit bit buffer refilled
 8 bytes at a time when no `0xFF` is in sight, kept in a local copy (the
 reader is `Copy`) during each block and handed by value to the slow path;
-a combined 10-bit Huffman lookup giving run, size and the sign-extended
-value at once; end-of-block and ZRL folded into the same "skip `run`,
+a combined Huffman lookup giving run, size and the sign-extended value at
+once; end-of-block and ZRL folded into the same "skip `run`,
 write, advance" step as every other coefficient (no branch on the symbol
 kind); dequantisation fused into coefficient decoding; and the IDCT
 shortcuts above.
@@ -121,7 +139,8 @@ output bit-identical to libjpeg-turbo, no `unsafe`, and hostile input
 rejected instead of crashing.
 
 **Can't claim (yet):**
-- **RGB output in general:** a tie on 4:2:2, slower on 4:4:4.
+- **8-bit grayscale in general:** 1.15× on one image, a tie on the
+  other; libjpeg-turbo's NEON may win on some 8-bit content.
 - **Other machines:** only an Apple M3 Pro was tested. On x86 libjpeg-turbo
   uses AVX2, which may change the 8-bit results.
 - **Other content:** only quality 90. At lower quality more blocks are

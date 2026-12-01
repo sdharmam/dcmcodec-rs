@@ -144,7 +144,7 @@ fn h2v2_fancy<S: Sample>(near: &[S], far: &[S], sums: &mut [i32], dst: &mut [S])
 
 /// libjpeg's `ycc_rgb_convert` (16-bit fixed point, `SCALEBITS` = 16).
 #[inline(always)]
-fn ycc_to_rgb<S: Sample>(y: i32, cb: i32, cr: i32) -> (S, S, S) {
+pub(crate) fn ycc_to_rgb<S: Sample>(y: i32, cb: i32, cr: i32) -> (S, S, S) {
     const ONE_HALF: i32 = 1 << 15;
     let (cb, cr) = (cb - S::CENTER, cr - S::CENTER);
     let r = y + ((91881 * cr + ONE_HALF) >> 16);
@@ -192,14 +192,48 @@ fn put_row3<S: Sample, const BYTES: usize>(dst: &mut [u8], a: &[S], b: &[S], c: 
     }
 }
 
-/// Converts one row from YCbCr to RGB. Kept out of line, with plain
-/// indexed loops, so that it vectorises.
+/// Converts one row from YCbCr to RGB, any precision. Kept out of line, with
+/// plain indexed loops, so that it vectorises.
 #[inline(never)]
-fn convert_row<S: Sample>(y: &[S], cb: &[S], cr: &[S], r: &mut [S], g: &mut [S], b: &mut [S]) {
+pub(crate) fn ycc_row_generic<S: Sample>(
+    y: &[S],
+    cb: &[S],
+    cr: &[S],
+    r: &mut [S],
+    g: &mut [S],
+    b: &mut [S],
+) {
     let n = y.len();
     let (cb, cr, r, g, b) = (&cb[..n], &cr[..n], &mut r[..n], &mut g[..n], &mut b[..n]);
     for x in 0..n {
         (r[x], g[x], b[x]) = ycc_to_rgb::<S>(y[x].get(), cb[x].get(), cr[x].get());
+    }
+}
+
+/// [`ycc_to_rgb`] for 8-bit samples, computed in 16-bit lanes so that twice
+/// as many pixels fit in a vector register. Exactly equal: each 16.16
+/// fixed-point constant is split into a whole part and a fraction below
+/// 1/2 (e.g. 91881 = 65536 + 26345), and `(65536·k·x + p) >> 16` is
+/// `k·x + (p >> 16)` because the first term is an exact multiple.
+#[inline(never)]
+pub(crate) fn ycc_row_u8(y: &[u8], cb: &[u8], cr: &[u8], r: &mut [u8], g: &mut [u8], b: &mut [u8]) {
+    let n = y.len();
+    let (cb, cr, r, g, b) = (&cb[..n], &cr[..n], &mut r[..n], &mut g[..n], &mut b[..n]);
+    // High 16 bits, rounded, of a 16x16-bit product (plus another).
+    let hi = |p: i32| ((p + 32768) >> 16) as i16;
+    for x in 0..n {
+        let yy = y[x] as i16;
+        let (u, v) = (cb[x] as i16 - 128, cr[x] as i16 - 128);
+        let (u32_, v32) = (u as i32, v as i32);
+        // 1.40200: 91881 = 65536 + 26345
+        let ro = v + hi(v32 * 26345);
+        // -0.34414 cb - 0.71414 cr: -46802 = -65536 + 18734
+        let go = -v + hi(u32_ * -22554 + v32 * 18734);
+        // 1.77200: 116130 = 2 * 65536 - 14942
+        let bo = 2 * u + hi(u32_ * -14942);
+        r[x] = (yy + ro).clamp(0, 255) as u8;
+        g[x] = (yy + go).clamp(0, 255) as u8;
+        b[x] = (yy + bo).clamp(0, 255) as u8;
     }
 }
 
@@ -250,7 +284,7 @@ fn write<S: Sample, const BYTES: usize>(
         }
         if n == 3 && convert {
             let [r, g, b] = &mut rgb;
-            convert_row(rows[0], rows[1], rows[2], r, g, b);
+            S::ycc_row(rows[0], rows[1], rows[2], r, g, b);
             rows[..3].copy_from_slice(&[&rgb[0][..width], &rgb[1][..width], &rgb[2][..width]]);
         }
         if planar || n == 1 {
@@ -272,4 +306,25 @@ fn write<S: Sample, const BYTES: usize>(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sixteen_bit_lane_conversion_equals_libjpeg_formula() {
+        let cb: Vec<u8> = (0..=255u8).collect();
+        for cr in 0..=255u8 {
+            let crs = [cr; 256];
+            for y in [0u8, 1, 37, 127, 128, 200, 254, 255] {
+                let ys = [y; 256];
+                let (mut r, mut g, mut b) = ([0u8; 256], [0u8; 256], [0u8; 256]);
+                ycc_row_u8(&ys, &cb, &crs, &mut r, &mut g, &mut b);
+                let (mut r2, mut g2, mut b2) = ([0u8; 256], [0u8; 256], [0u8; 256]);
+                ycc_row_generic(&ys, &cb, &crs, &mut r2, &mut g2, &mut b2);
+                assert_eq!((r, g, b), (r2, g2, b2), "y {y} cr {cr}");
+            }
+        }
+    }
 }

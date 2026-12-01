@@ -146,22 +146,22 @@ cargo test --workspace
 ### JPEG baseline/extended
 
 On a single thread, dcmcodec was the fastest of six lossy JPEG decoders on
-all 8 files: 1.10–1.40× faster than libjpeg-turbo 3.2 (hand-written NEON)
-and 1.8–2.9× faster than DCMTK and GDCM, with output bit-identical to all
-three. The margin is largest on 12-bit images, where libjpeg-turbo has no
-SIMD code. Asked for RGB instead of the stored YCbCr, dcmcodec ties
-libjpeg-turbo on 4:2:2 and is 7% slower on 4:4:4: libjpeg-turbo's NEON
-colour conversion is the one part that safe, compiler-vectorised Rust has
-not matched.
+7 of 8 files, 1.15–1.49× faster than libjpeg-turbo 3.2 (hand-written NEON),
+and tied with it on the eighth (an 8-bit CR, 1.89 vs 1.88 ms). It was
+1.7–3.5× faster than DCMTK and GDCM (comparing RGB with RGB where DCMTK
+converts colour), with output bit-identical to all three. The margin is
+largest on 12-bit images, where libjpeg-turbo has no SIMD code.
+Converting YCbCr to RGB, it is also 1.05× faster than libjpeg-turbo's NEON
+colour conversion.
 
 | Image | **dcmcodec** | libjpeg-turbo (C) | DCMTK (C++) | GDCM (C++) | dicom-rs |
 |---|---|---|---|---|---|
-| Fuji CR 1760², 8-bit | **1.65 ms** | 1.82 ms | 4.41 ms | 3.49 ms | 1.94 ms |
-| Philips CR 1841×1955, 12-bit | **11.6 ms** | 14.7 ms | 25.4 ms | 21.7 ms | unsupported |
-| GE ultrasound 640×480, 4:2:2 | **0.55 ms** | 0.74 ms | 1.77 ms | 1.61 ms | fails (off by 3) |
-| 100-slice CT 512², 12-bit | **80.5 ms** | 105.8 ms | 177.3 ms | 155.1 ms | unsupported |
+| Fuji CR 1760², 8-bit | 1.89 ms | **1.88 ms** | 4.61 ms | 3.18 ms | 2.03 ms |
+| Philips CR 1841×1955, 12-bit | **10.7 ms** | 15.1 ms | 31.5 ms | 22.3 ms | unsupported |
+| GE ultrasound 640×480, 4:2:2 | **0.54 ms** | 0.75 ms | 2.16 ms | 1.50 ms | fails (off by 3) |
+| 100-slice CT 512², 12-bit | **74.5 ms** | 106.2 ms | 175.2 ms | 151.6 ms | unsupported |
 
-With 8 threads, the 100-slice CT decodes in 15.3 ms.
+With 8 threads, the 100-slice CT decodes in 14.6 ms.
 
 ### JPEG-LS
 
@@ -222,8 +222,8 @@ With `--threads 8`, the 100-slice CT decodes in 3.5 ms.
 5. **WebAssembly package** (`wasm-bindgen`) as a drop-in for Cornerstone3D's
    codec loaders.
 6. **Python bindings** (PyO3) as a pydicom pixel-data plugin.
-7. **Lossy JPEG extras:** progressive and arithmetic-coded decoding, an
-   encoder, and closing the RGB-conversion gap to libjpeg-turbo's NEON.
+7. **Lossy JPEG extras:** progressive and arithmetic-coded decoding, and
+   an encoder.
 
 ## Licence
 
