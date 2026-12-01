@@ -24,8 +24,8 @@ provide drop-in decoders where that class of bug cannot happen:
 | JPEG Lossless, Process 14 (all 7 predictors) | 1.2.840.10008.1.2.4.57 / .70 | ✅ decode + encode |
 | JPEG-LS, lossless and near-lossless (all interleave modes, LSE, HP colour transforms) | 1.2.840.10008.1.2.4.80 / .81 | ✅ decode + encode |
 | JPEG baseline and extended (8/12-bit DCT, Huffman; any whole-number subsampling) | 1.2.840.10008.1.2.4.50 / .51 | ✅ decode (bit-identical to libjpeg-turbo) |
-| HTJ2K | 1.2.840.10008.1.2.4.201–203 | planned |
-| JPEG 2000 | 1.2.840.10008.1.2.4.90 / .91 | planned |
+| JPEG 2000, lossless and lossy (all progression orders, tiles, layers, precincts, POC, PPM/PPT, ROI, every code-block style) | 1.2.840.10008.1.2.4.90 / .91 | ✅ decode |
+| HTJ2K (cleanup, SigProp and MagRef passes) | 1.2.840.10008.1.2.4.201 / .202 / .203 | ✅ decode |
 
 ## Layout
 
@@ -36,15 +36,19 @@ crates/
   dcmcodec-jpegll JPEG Lossless (Process 14) decoder/encoder (no_std)
   dcmcodec-jpegls JPEG-LS (T.87) decoder/encoder (no_std)
   dcmcodec-jpeg   JPEG baseline/extended (T.81 sequential DCT) decoder (no_std)
+  dcmcodec-j2k    JPEG 2000 (T.800) and HTJ2K (T.814) decoder (no_std;
+                  optional `std` feature for multithreaded code-blocks)
   dcmcodec-cli    `dcmcodec` command-line tool (uses dicom-rs to read files)
   dcmcodec-bench  in-process timing against dicom-rs's decoders
 testdata/         RLE samples + pydicom-decoded reference output
 testdata/jpegll/  JPEG Lossless samples from 3 encoders + expected hashes
 testdata/jpegls/  JPEG-LS samples from 3+ encoders, T.87 conformance streams
 testdata/jpeg/    JPEG baseline/extended samples from 3+ encoders + expected hashes
-scripts/          regenerate reference output and JPEG / JPEG-LS test data
+testdata/j2k/     JPEG 2000 / HTJ2K samples from 4 encoders + expected hashes
+scripts/          regenerate reference output and JPEG Lossless / JPEG-LS /
+                  lossy JPEG / JPEG 2000 test data
 bench/            benchmarks vs DCMTK, GDCM, CharLS, libjpeg-turbo, libjpeg,
-                  pylibjpeg-rle, dicom-rs and pydicom
+                  OpenJPEG, OpenJPH, pylibjpeg-rle, dicom-rs and pydicom
 ```
 
 ## Usage
@@ -66,9 +70,11 @@ target/release/dcmcodec decode testdata/MR_small_RLE.dcm -o out.raw
 target/release/dcmcodec bench  testdata/SC_rgb_rle_32bit_2frame.dcm --threads 8
 ```
 
-The CLI picks the codec from the file's transfer syntax, and handles JPEG
-and JPEG-LS frames split across several fragments (with or without a Basic Offset
-Table).
+The CLI picks the codec from the file's transfer syntax, and handles JPEG,
+JPEG-LS and JPEG 2000 frames split across several fragments (with or without a
+Basic Offset Table). For a single-frame JPEG 2000 file, `--threads N` decodes
+the code-blocks on N threads; for multi-frame files it decodes frames in
+parallel.
 
 **Lossy JPEG colour.** DICOM stores lossy JPEG colour as YCbCr
 (`YBR_FULL_422` or `YBR_FULL`). `dcmcodec-jpeg` returns the components as
@@ -85,8 +91,11 @@ Each codec's `DecodeOptions` lets you choose:
   not at byte 64, or runs that spill past a byte plane. For JPEG: a missing
   EOI, data that runs out early, or out-of-sequence restart markers (and,
   for lossy JPEG, a 12-bit baseline frame or scan fields other than
-  `Ss = 0, Se = 63`);
+  `Ss = 0, Se = 63`). For JPEG 2000: a missing EOC, truncated tile-parts
+  or packets, missing EPH markers, unknown markers;
 - `limits.max_frame_bytes`: largest frame to allocate (default 1 GiB).
+  JPEG 2000 also caps tiles, precincts, code-blocks and quality layers
+  (`j2k_limits`), so a forged header cannot ask for huge structures.
 
 ## Testing
 
@@ -121,6 +130,17 @@ cargo test --workspace
   libjpeg-turbo 3.2 (accurate integer IDCT, fancy upsampling), both as
   stored components and as RGB. DCMTK and GDCM match it too, except on
   4:4:0; `testdata/jpeg/README.md` explains every difference.
+- **Reference check, JPEG 2000 / HTJ2K:** 58 DICOM files from OpenJPEG,
+  GDCM, OpenJPH and pydicom's samples (5/3 and 9/7, 8–16 bits signed and
+  unsigned, RGB with and without RCT/ICT, tiles, layers, precincts, all
+  five progression orders, POC, ROI, every code-block style flag, SOP/EPH,
+  tile-parts, odd sizes, multi-frame, fragmented frames; HTJ2K lossless,
+  lossy and RPCL). Lossless files decode identically to OpenJPEG and a
+  second check (GDCM, OpenJPH or the source image); lossy files are within
+  1 of OpenJPEG at every sample (most are identical), as listed in
+  `testdata/j2k/README.md`. The ISO T.803 conformance streams within
+  DICOM's scope and Kakadu's HTJ2K test streams (with refinement passes)
+  were also checked.
 - **Round trips:** RLE in every supported shape (8/16/32/64-bit, grayscale
   and RGB, both layouts, odd sizes). JPEG with every predictor, precisions
   2–16, grayscale and RGB, interleaved and per-component scans, and restart
@@ -138,7 +158,12 @@ cargo test --workspace
   malformed SOF, DQT, DHT, SOS and DRI segments, bad sampling factors,
   header mismatches, forged sizes, other processes, truncation at every
   byte of 6 streams, 12,000 mutated streams and 1,800 streams of random
-  entropy-coded data. All of
+  entropy-coded data. For JPEG 2000: 64 tests
+  with malformed and forged marker segments (sizes, tile counts,
+  decomposition levels, code-block and precinct sizes against the limits),
+  header mismatches, truncation at every byte, and about 30,000 mutated,
+  randomly structured or random-data streams per run (1.5 million more in
+  longer runs). All of
   them return errors, with no panics or out-of-bounds access.
 
 ## Performance
@@ -162,6 +187,27 @@ colour conversion.
 | 100-slice CT 512², 12-bit | **74.5 ms** | 106.2 ms | 175.2 ms | 151.6 ms | unsupported |
 
 With 8 threads, the 100-slice CT decodes in 14.6 ms.
+
+### JPEG 2000 and HTJ2K
+
+On a single thread, dcmcodec was the fastest of six decoders on 7 of 10
+HTJ2K files (1.12–1.94× faster than OpenJPEG; OpenJPH was faster on two
+lossless files). On classic JPEG 2000 it is competitive but **not**
+faster: fastest on 1 of 8 files, and up to 15% slower than OpenJPEG on
+lossless ones. Every decoder's output was checked against OpenJPEG's
+(lossless identical, lossy within 1).
+
+| Image | **dcmcodec** | OpenJPEG | OpenJPH | dicom-rs |
+|---|---|---|---|---|
+| Philips CR 1841×1955, J2K lossless | 419 ms | 373 ms | – | **363 ms** |
+| Fuji CR 1760², J2K lossy | **29.7 ms** | 30.9 ms | – | 31.8 ms |
+| Philips MR 1024², J2K lossless | 68.0 ms | 64.9 ms | – | **64.3 ms** |
+| Fuji CR 1760², HTJ2K lossless | **14.1 ms** | 20.5 ms | 16.0 ms | 20.2 ms |
+| Philips MR 1024², HTJ2K lossless | **6.25 ms** | 12.1 ms | 6.44 ms | 12.2 ms |
+
+With `--threads 11` the Philips CR (lossless) decodes in 62 ms, but
+OpenJPEG's own multithreading (52 ms) is better on large frames because it
+also parallelises the wavelet. Details in [bench/README.md](bench/README.md).
 
 ### JPEG-LS
 
@@ -217,8 +263,8 @@ With `--threads 8`, the 100-slice CT decodes in 3.5 ms.
 2. **Wider benchmarks:** dcm4che, fo-dicom, Orthanc, and Linux x86 servers.
 3. **JPEG Lossless quirks:** opt-in workarounds for the known
    "predictor 6" and "Cornell" encoder bugs that DCMTK supports.
-4. **HTJ2K decoder** with multithreaded code-block decoding: the speed
-   win for browser viewers and AI pipelines.
+4. **JPEG 2000 speed:** close the remaining single-thread gap to OpenJPEG
+   on noisy high-bit-depth lossless images; parallelise the wavelet.
 5. **WebAssembly package** (`wasm-bindgen`) as a drop-in for Cornerstone3D's
    codec loaders.
 6. **Python bindings** (PyO3) as a pydicom pixel-data plugin.

@@ -12,6 +12,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "anyhow"
+version = "1.0.104"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
+
+[[package]]
 name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -132,6 +138,7 @@ name = "dcmcodec-bench"
 version = "0.1.0"
 dependencies = [
  "dcmcodec-core",
+ "dcmcodec-j2k",
  "dcmcodec-jpeg",
  "dcmcodec-jpegll",
  "dcmcodec-jpegls",
@@ -147,6 +154,7 @@ name = "dcmcodec-cli"
 version = "0.1.0"
 dependencies = [
  "dcmcodec-core",
+ "dcmcodec-j2k",
  "dcmcodec-jpeg",
  "dcmcodec-jpegll",
  "dcmcodec-jpegls",
@@ -160,6 +168,14 @@ dependencies = [
 [[package]]
 name = "dcmcodec-core"
 version = "0.1.0"
+
+[[package]]
+name = "dcmcodec-j2k"
+version = "0.1.0"
+dependencies = [
+ "dcmcodec-core",
+ "sha2",
+]
 
 [[package]]
 name = "dcmcodec-jpeg"
@@ -273,6 +289,7 @@ dependencies = [
  "dicom-encoding",
  "jpeg-decoder",
  "jpeg-encoder",
+ "jpeg2k",
  "lazy_static",
  "tracing",
 ]
@@ -449,6 +466,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a0370574b86f7eca156b9f298392b5e69a23f8c86f3f865add60bbc2e79467a6"
 
 [[package]]
+name = "jpeg2k"
+version = "0.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "be2982db6b9f254c9df44d89bcfdc758924d538f576d9649f5b10008150f2a60"
+dependencies = [
+ "anyhow",
+ "log",
+ "openjpeg-sys",
+ "thiserror",
+]
+
+[[package]]
 name = "js-sys"
 version = "0.3.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -500,6 +529,16 @@ name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
+
+[[package]]
+name = "openjpeg-sys"
+version = "1.0.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "92682cb92e7b01e2c020cf8ec12f3374558924bb24621df1112d8a7c93d419ef"
+dependencies = [
+ "cc",
+ "libc",
+]
 
 [[package]]
 name = "pin-project-lite"
@@ -607,6 +646,26 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
+]
+
+[[package]]
+name = "thiserror"
+version = "1.0.69"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b6aaf5339b578ea85b50e080feb250a3e8ae8cfcdff9a461c9ec2904bc923f52"
+dependencies = [
+ "thiserror-impl",
+]
+
+[[package]]
+name = "thiserror-impl"
+version = "1.0.69"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4fee6c4efc90059e10f81e6d42c60a18f76588c3d74cb83a0b242a2b6c7504c1"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]

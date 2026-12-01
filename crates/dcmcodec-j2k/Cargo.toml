@@ -1,0 +1,17 @@
+[package]
+name = "dcmcodec-j2k"
+description = "Memory-safe DICOM JPEG 2000 (ITU-T T.800) and HTJ2K (T.814) decoder"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+# Multithreaded code-block decoding (DecodeOptions::threads).
+std = []
+
+[dependencies]
+dcmcodec-core.workspace = true
+
+[dev-dependencies]
+sha2 = "0.10"

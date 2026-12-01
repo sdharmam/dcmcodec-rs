@@ -2,11 +2,12 @@
 //!
 //! Supported transfer syntaxes: RLE Lossless, JPEG Lossless Process 14
 //! (any predictor, and selection value 1), JPEG-LS (lossless and
-//! near-lossless), and JPEG baseline/extended (8- and 12-bit lossy).
+//! near-lossless), JPEG baseline/extended (8- and 12-bit lossy), and JPEG 2000 /
+//! HTJ2K (lossless and lossy).
 //!
 //! ```text
 //! dcmcodec info   <file.dcm>
-//! dcmcodec decode <file.dcm> -o <out.raw> [--planar] [--strict] [--rgb]
+//! dcmcodec decode <file.dcm> -o <out.raw> [--planar] [--strict] [--rgb] [--threads N]
 //! dcmcodec bench  <file.dcm> [--iterations N] [--threads N]
 //! ```
 
@@ -24,17 +25,18 @@ type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 const USAGE: &str = "\
 usage:
   dcmcodec info   <file.dcm>
-  dcmcodec decode <file.dcm> -o <out.raw> [--planar] [--strict] [--rgb]
+  dcmcodec decode <file.dcm> -o <out.raw> [--planar] [--strict] [--rgb] [--threads N]
   dcmcodec bench  <file.dcm> [--iterations N] [--threads N]
 
-Supports RLE Lossless, JPEG Lossless (Process 14), JPEG-LS and JPEG
-baseline/extended files. Lossy JPEG colour is returned as stored (normally
-YCbCr) unless --rgb is given.
+Supports RLE Lossless, JPEG Lossless (Process 14), JPEG-LS, JPEG
+baseline/extended, JPEG 2000 and HTJ2K files. Lossy JPEG colour is returned as
+stored (normally YCbCr) unless --rgb is given.
 
 decode writes every frame, back to back, as raw little-endian samples
 (interleaved unless --planar is given). bench times decoding only (the file
 is read once up front) and reports the median of all iterations; --threads
-decodes frames in parallel.";
+decodes frames in parallel (or, for a single JPEG 2000 frame, its
+code-blocks).";
 
 /// Options shared by every codec.
 #[derive(Debug, Clone, Copy, Default)]
@@ -43,6 +45,9 @@ struct Options {
     strict: bool,
     /// JPEG baseline/extended only: convert YCbCr to RGB.
     rgb: bool,
+    /// Threads inside one frame (JPEG 2000 code-blocks); used when frames
+    /// are not decoded in parallel.
+    block_threads: usize,
 }
 
 fn main() -> ExitCode {
@@ -84,7 +89,10 @@ fn run(args: &[String]) -> Result<()> {
 
     match command.as_str() {
         "info" => info(&file),
-        "decode" => decode(&file, &output.ok_or("decode needs -o <out.raw>")?, &options),
+        "decode" => {
+            options.block_threads = threads.max(1);
+            decode(&file, &output.ok_or("decode needs -o <out.raw>")?, &options)
+        }
         "bench" => bench(&file, iterations, threads.max(1), &options),
         _ => Err(USAGE.into()),
     }
@@ -96,6 +104,7 @@ enum Codec {
     JpegLossless,
     JpegLs,
     Jpeg,
+    Jpeg2000,
 }
 
 impl Codec {
@@ -109,6 +118,7 @@ impl Codec {
             | dcmcodec_jpegls::TRANSFER_SYNTAX_UID_NEAR_LOSSLESS => Some(Codec::JpegLs),
             dcmcodec_jpeg::TRANSFER_SYNTAX_UID_BASELINE
             | dcmcodec_jpeg::TRANSFER_SYNTAX_UID_EXTENDED => Some(Codec::Jpeg),
+            uid if dcmcodec_j2k::TRANSFER_SYNTAX_UIDS.contains(&uid) => Some(Codec::Jpeg2000),
             _ => None,
         }
     }
@@ -119,6 +129,7 @@ impl Codec {
             Codec::JpegLossless => "JPEG Lossless (Process 14)",
             Codec::JpegLs => "JPEG-LS",
             Codec::Jpeg => "JPEG baseline/extended",
+            Codec::Jpeg2000 => "JPEG 2000",
         }
     }
 
@@ -167,6 +178,15 @@ impl Codec {
                 };
                 dcmcodec_jpeg::decode_frame_into(input, info, &o, out)?
             }
+            Codec::Jpeg2000 => {
+                let o = dcmcodec_j2k::DecodeOptions {
+                    layout: options.layout,
+                    strict: options.strict,
+                    threads: options.block_threads,
+                    ..Default::default()
+                };
+                dcmcodec_j2k::decode_frame_into(input, info, &o, out)?
+            }
         }
         Ok(())
     }
@@ -190,8 +210,8 @@ fn load(path: &Path) -> Result<Image> {
         .to_string();
     let codec = Codec::from_uid(&uid).ok_or_else(|| {
         format!(
-            "transfer syntax {uid} is not supported (RLE Lossless, JPEG Lossless, JPEG-LS or \
-             JPEG baseline/extended only)"
+            "transfer syntax {uid} is not supported (RLE Lossless, JPEG Lossless, JPEG-LS, \
+             JPEG baseline/extended, JPEG 2000 or HTJ2K only)"
         )
     })?;
 
@@ -258,9 +278,15 @@ fn split_frames(
             position += 8 + fragment.len() as u64;
         }
     } else {
-        // No usable offset table: each frame starts with a JPEG SOI marker.
+        // No usable offset table: each frame starts with a JPEG SOI marker
+        // (or a JPEG 2000 SOC marker).
+        let start: &[u8] = if codec == Codec::Jpeg2000 {
+            &[0xFF, 0x4F]
+        } else {
+            &[0xFF, 0xD8]
+        };
         for fragment in fragments {
-            if fragment.starts_with(&[0xFF, 0xD8]) || grouped.is_empty() {
+            if fragment.starts_with(start) || grouped.is_empty() {
                 grouped.push(Vec::new());
             }
             grouped
@@ -327,6 +353,29 @@ fn info(path: &Path) -> Result<()> {
             println!("jpeg colour space: {:?}", h.color_space);
         }
     }
+    if image.codec == Codec::Jpeg2000 {
+        if let Some(first) = image.frames.first() {
+            let h = dcmcodec_j2k::read_header(first)?;
+            let coder = if h.high_throughput { "HT" } else { "classic" };
+            let wavelet = if h.reversible {
+                "5/3 reversible"
+            } else {
+                "9/7 irreversible"
+            };
+            println!(
+                "j2k precision:     {} bits{}",
+                h.precision,
+                if h.signed { " signed" } else { "" }
+            );
+            println!("j2k block coder:   {coder}");
+            println!(
+                "j2k wavelet:       {wavelet}, {} levels",
+                h.decomposition_levels
+            );
+            println!("j2k layers:        {} ({:?})", h.layers, h.progression);
+            println!("j2k tiles:         {}", h.tiles);
+        }
+    }
     println!("compressed:        {compressed} bytes");
     println!(
         "decoded:           {decoded} bytes ({:.2}:1)",
@@ -367,6 +416,15 @@ fn decode(path: &Path, output: &Path, options: &Options) -> Result<()> {
 
 fn bench(path: &Path, iterations: usize, threads: usize, options: &Options) -> Result<()> {
     let image = load(path)?;
+    // A single JPEG 2000 frame is split by code-block instead of by frame.
+    let mut options = *options;
+    let threads = if image.frames.len() == 1 && image.codec == Codec::Jpeg2000 {
+        options.block_threads = threads;
+        1
+    } else {
+        threads
+    };
+    let options = &options;
     let frame_size = image.frame.frame_size()?;
     let mut out = vec![0u8; frame_size * image.frames.len()];
     let mut times = Vec::with_capacity(iterations);

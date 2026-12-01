@@ -5,6 +5,10 @@
   (with NEON) on one thread, and tied with it on the eighth (8-bit Fuji
   CR), with bit-identical output. Converting to RGB it is also faster than
   libjpeg-turbo's NEON RGB path (1.05×).
+- [JPEG 2000 and HTJ2K](#jpeg-2000-and-htj2k): on HTJ2K dcmcodec was the
+  fastest of 6 decoders on 7 of 10 files (1.12–1.94× faster than OpenJPEG);
+  on classic JPEG 2000 it is competitive but not faster: fastest on 1 of 8
+  files, up to 15% slower than OpenJPEG on lossless ones.
 - [JPEG-LS](#jpeg-ls): dcmcodec was fastest of 6 decoders on 7 of 8 files,
   1.17–1.9× faster than CharLS 2.4.5, and tied with CharLS on the eighth.
 - [JPEG Lossless](#jpeg-lossless-process-14): dcmcodec was fastest of 6
@@ -163,6 +167,155 @@ clang -O3 bench/turbo_dct_bench.c -o bench/build/turbo_dct_bench \
 clang++ -std=c++17 -O3 -DNDEBUG bench/dcmtk_bench.cpp -o bench/build/dcmtk_bench -I/opt/homebrew/include \
   -L/opt/homebrew/lib -ldcmjpls -ldcmtkcharls -ldcmjpeg -lijg8 -lijg12 -lijg16 -ldcmimgle -ldcmdata -loflog -lofstd -lz
 /tmp/jpeg-venv/bin/python -I bench/compare_jpeg.py bench/data/jpeg/*.dcm
+```
+
+# JPEG 2000 and HTJ2K
+
+Measured 2026-12-01 on an Apple M3 Pro, release builds, one run of every
+decoder per file, interleaved file by file, each file timed only once the
+1-minute load average was below 5 (it was 2.9–4.2 for every file; 4.0 at the
+start, 3.4 at the end).
+
+**Files:** the real WG-04 images from pydicom's test data: Philips CR
+1841×1955 (15-bit), Fuji CR 1760² (10-bit), Philips MR 1024² (12-bit) and a GE
+ultrasound 640×480 RGB, each as JPEG 2000 lossless (`J2KR`, `.4.90`) and lossy
+(`J2KI`, `.4.91`). For HTJ2K the same pixels were re-encoded with OpenJPH
+(`ojph_compress -reversible true`, and `-qstep 0.005` for lossy; the lossless
+round trip is checked) and wrapped as `.4.201`/`.4.203`; plus pydicom's two
+HTJ2K samples. All are single-tile, single-layer, 5 decomposition levels.
+
+**Decoders:**
+
+| Decoder | Language | How it was called |
+|---|---|---|
+| **dcmcodec** | Rust | `dcmcodec bench` (one thread unless noted) |
+| OpenJPEG 2.5.4 (Homebrew) | C | Native harness `openjpeg_bench.c`, codestream in memory, `opj_codec_set_threads(1)`; also with all cores |
+| OpenJPH 0.33 (Homebrew) | C++ | Native harness `openjph_bench.cpp` (HTJ2K only), `mem_infile` |
+| pylibjpeg-openjpeg 2.6 (OpenJPEG 2.5.2) | C | `openjpeg.decode` in-process from Python |
+| dicom-rs 0.10 (`openjpeg-sys`, OpenJPEG 2.5.3 built from source) | Rust + C | In-process from Rust (`dcmcodec-bench`) |
+| GDCM 3.2.6 | C++ (OpenJPEG inside) | Python binding, `ImageChangeTransferSyntax`; multithreaded and not limitable from Python, so its column is wall time on all cores, with its CPU time in brackets |
+
+**Same rules for all of them:** the file is in memory, only the decode is
+timed, median of 20 runs after a warm-up. Every decoder's output was checked
+before its time counted: lossless outputs must be bit-identical to
+OpenJPEG's (all were); lossy outputs within 1 of OpenJPEG's at every sample
+(all were; the number of differing samples is below).
+
+## Results: median decode time (ms), one thread
+
+| Image | **dcmcodec** | OpenJPEG | OpenJPH | pylibjpeg-openjpeg | dicom-rs | GDCM (all cores) |
+|---|---|---|---|---|---|---|
+| Philips CR 1841×1955, J2K lossless | 419.2 | 372.6 | – | 366.2 | **363.3** | 49.3 (CPU 473) |
+| Philips CR, J2K lossy | 81.0 | 78.9 | – | 76.3 | **74.4** | 15.7 (CPU 99) |
+| Fuji CR 1760², J2K lossless | 98.3 | **89.3** | – | 91.1 | 90.2 | 14.7 (CPU 120) |
+| Fuji CR, J2K lossy | **29.7** | 30.9 | – | 33.1 | 31.8 | 9.31 (CPU 41) |
+| Philips MR 1024², J2K lossless | 68.0 | 64.9 | – | 64.5 | **64.3** | 10.5 (CPU 84) |
+| Philips MR, J2K lossy | 15.7 | **15.4** | – | 16.4 | 15.9 | 4.60 (CPU 21) |
+| GE US 640×480 RGB, J2K lossless | 22.4 | 21.6 | – | 21.4 | **21.3** | 5.41 (CPU 32) |
+| GE US, J2K lossy | 10.5 | 10.5 | – | **10.0** | 10.6 | 4.17 (CPU 16) |
+| Philips CR, HTJ2K lossless | 26.0 | 31.2 | **24.1** | 29.5 | 30.0 | 8.76 (CPU 42) |
+| Philips CR, HTJ2K lossy | **24.4** | 29.8 | 28.2 | 30.6 | 29.7 | 10.2 (CPU 40) |
+| Fuji CR, HTJ2K lossless | **14.1** | 20.5 | 16.0 | 21.3 | 20.2 | 6.28 (CPU 29) |
+| Fuji CR, HTJ2K lossy | **12.7** | 17.4 | 17.7 | 19.2 | 18.5 | 7.49 (CPU 25) |
+| Philips MR, HTJ2K lossless | **6.25** | 12.1 | 6.44 | 12.5 | 12.2 | 3.51 (CPU 18) |
+| Philips MR, HTJ2K lossy | **5.10** | 6.91 | 6.53 | 7.56 | 7.37 | 3.14 (CPU 10) |
+| GE US, HTJ2K lossless | **3.60** | 5.62 | 4.19 | 4.78 | 5.59 | 3.03 (CPU 11) |
+| GE US, HTJ2K lossy | **4.75** | 5.53 | 6.04 | 5.01 | 5.59 | 3.25 (CPU 10) |
+| pydicom `HTJ2KLossless_08_RGB` | 6.87 | 8.74 | **6.71** | 7.76 | 8.20 | 3.38 (CPU 14) |
+| pydicom `HTJ2K_08_RGB` (lossy) | **6.36** | 7.14 | 7.30 | **6.36** | 7.16 | 3.40 (CPU 11) |
+
+**HTJ2K:** dcmcodec was the fastest single-thread decoder on 7 of 10 files
+and tied on an eighth, 1.12–1.94× faster than OpenJPEG on all ten. OpenJPH
+was faster on two lossless files (the 15-bit CR, 24.1 vs 26.0 ms, and the
+8-bit RGB sample, 6.71 vs 6.87 ms). Caveat: Homebrew's OpenJPH on Apple
+Silicon appears to run without its SIMD paths (they target x86), so on x86
+with AVX2 OpenJPH would very likely be faster than here.
+
+**Classic JPEG 2000: dcmcodec does not win.** It was fastest on 1 of 8 files
+(the lossy Fuji CR) and level with OpenJPEG on the lossy MR and US. It is
+2–15% slower than the fastest OpenJPEG build on the rest. The worst is the
+noisy 15-bit lossless CR (419 vs 363 ms): almost all of its time is spent
+in MQ-coded refinement passes, ~36 million decisions for 3.6 million
+samples, where each decision is a serial dependency chain of table loads
+and arithmetic. dcmcodec's MQ decoder already keeps its registers in
+locals and has no data-dependent branches in the refinement pass. We did
+not find the last 15%.
+
+## Multithreaded
+
+With `--threads 11` (code-blocks decoded in parallel, one frame):
+
+| Image | **dcmcodec** 11 threads | OpenJPEG all cores | GDCM all cores |
+|---|---|---|---|
+| Philips CR, J2K lossless | 62.3 | 52.2 | 49.3 |
+| Philips CR, J2K lossy | 20.6 | 13.8 | 15.7 |
+| Fuji CR, J2K lossless | 17.3 | 14.4 | 14.7 |
+| Philips MR, J2K lossless | 10.7 | 10.7 | 10.5 |
+| Philips CR, HTJ2K lossless | 10.8 | 7.79 | 8.76 |
+| Philips MR, HTJ2K lossless | **2.66** | 3.36 | 3.51 |
+
+OpenJPEG's own multithreading is better on large frames: it also
+parallelises the inverse wavelet, which dcmcodec still runs on one thread
+(that is why the lossy CR gains only 4×). For multi-frame series the CLI
+decodes frames in parallel instead.
+
+## Lossy differences from OpenJPEG
+
+All within 1. Samples that differ (pylibjpeg-openjpeg, GDCM and dicom-rs
+differ in none):
+
+| Image | dcmcodec | OpenJPH |
+|---|---|---|
+| Philips CR, J2K lossy | 13,702 of 3.6 M | – |
+| Fuji CR, J2K lossy | 246 of 3.1 M | – |
+| Philips MR, J2K lossy | 707 of 1.0 M | – |
+| GE US, J2K lossy | 39 of 0.9 M | – |
+| Philips CR, HTJ2K lossy | 13,606 | 55,550 |
+| Fuji CR, HTJ2K lossy | 209 | 1,255 |
+| Philips MR, HTJ2K lossy | 799 | 1,170 |
+| GE US, HTJ2K lossy | 17 | 557 |
+| `HTJ2K_08_RGB` | 20 | 680 |
+
+dcmcodec uses OpenJPEG's 9/7 constants, step-size convention and rounding;
+the remaining differences come from floating-point evaluation order (and on
+arm64 the C compiler may fuse multiply-adds, which Rust does not).
+
+## How it got there
+
+- **Stripe columns as one word.** The classic coder's per-sample flags
+  live in one `u64` per column of four samples, so a pass tests and skips a
+  whole column with one load and a mask.
+- **MQ decoder in registers.** The decoder state is a `Copy` struct copied
+  into locals for each pass (explicit loops, no closures capturing it).
+  Predictable passes (significance, cleanup) use a branchy decision; the
+  refinement pass a branch-free one. Together ~15%.
+- **Lifting in place.** The horizontal wavelet lifts the low and high halves
+  in place (contiguous, vectorisable) before interleaving; the vertical pass
+  works on strips of 32 columns.
+- **HT decoder** follows the structure of OpenJPEG's and OpenJPH's (quad
+  pairs, 64-bit bit readers), written without pointer arithmetic.
+
+## What we can and can't claim
+
+- **HTJ2K:** fastest of six on 7 of 10 files on this machine, but against
+  an OpenJPH build without SIMD.
+- **Classic JPEG 2000:** competitive, not faster; OpenJPEG (all three builds)
+  is up to 15% faster on lossless images, and faster multithreaded.
+- **Kakadu**, the fastest commercial decoder, was not available.
+- **Only Apple M3 Pro**, no Linux x86 numbers.
+
+## Reproduce
+
+```bash
+mkdir -p bench/build
+clang -O2 bench/openjpeg_bench.c -o bench/build/openjpeg_bench \
+  -I/opt/homebrew/include/openjpeg-2.5 -L/opt/homebrew/lib -lopenjp2
+clang++ -std=c++17 -O2 -DNDEBUG bench/openjph_bench.cpp -o bench/build/openjph_bench \
+  -I/opt/homebrew/include -L/opt/homebrew/lib -lopenjph
+cargo build --release -p dcmcodec-cli -p dcmcodec-bench
+# Needs pydicom numpy python-gdcm pylibjpeg pylibjpeg-openjpeg; builds the
+# HTJ2K files in /tmp/j2k-bench on first use.
+ITERATIONS=20 python -I bench/compare_j2k.py
 ```
 
 # JPEG-LS

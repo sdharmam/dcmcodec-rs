@@ -1,7 +1,7 @@
 //! In-process comparison of Rust decoders (RLE, JPEG Lossless, JPEG-LS, JPEG
-//! baseline/extended) on the same file.
+//! baseline/extended, JPEG 2000 / HTJ2K) on the same file.
 //!
-//!   dcmcodec-bench <file.dcm> <iterations>
+//!   dcmcodec-bench <file.dcm> <iterations> [dicom-rs-out.raw]
 //!
 //! Both decoders get the same in-memory frames and reuse their output
 //! buffers, and both outputs must be identical. For lossy JPEG, where
@@ -10,7 +10,13 @@
 //! printed instead (`dicom-rs-maxdiff=N`). Prints one `name=ms` line per
 //! decoder (median over the iterations, after a warm-up).
 //!
-//! Assumes one fragment per frame (true for every benchmark file).
+//! JPEG 2000 / HTJ2K (dicom-rs through its `openjpeg-sys` feature) is the
+//! exception: lossy outputs may legitimately differ by 1, so the outputs are
+//! not asserted equal here; dicom-rs's output is written to the optional
+//! third argument and checked by `bench/compare_j2k.py` against OpenJPEG.
+//!
+//! Assumes one fragment per frame, or a single frame in any number of
+//! fragments (true for every benchmark file).
 
 use std::time::Instant;
 
@@ -56,7 +62,7 @@ fn main() {
         || uid == dcmcodec_jpeg::TRANSFER_SYNTAX_UID_EXTENDED;
     let jpegls = uid == dcmcodec_jpegls::TRANSFER_SYNTAX_UID_LOSSLESS
         || uid == dcmcodec_jpegls::TRANSFER_SYNTAX_UID_NEAR_LOSSLESS;
-    let fragments = obj
+    let mut fragments = obj
         .element(tags::PIXEL_DATA)
         .unwrap()
         .value()
@@ -64,15 +70,24 @@ fn main() {
         .unwrap()
         .to_vec();
     let frames = obj.number_of_frames().unwrap_or(1) as usize;
+    if frames == 1 && fragments.len() > 1 {
+        // A single frame split over several fragments (the WG-04 JPEG 2000 files).
+        fragments = vec![fragments.concat()];
+    }
     assert_eq!(fragments.len(), frames, "one fragment per frame expected");
     let frame_size = info.frame_size().unwrap();
+    let j2k = dcmcodec_j2k::TRANSFER_SYNTAX_UIDS.contains(&uid.as_str());
 
     // dcmcodec
     let mut ours = vec![0u8; frame_size * fragments.len()];
+    let mut ours_ok = true;
     let t = median_ms(iterations, || {
         for (f, dst) in fragments.iter().zip(ours.chunks_exact_mut(frame_size)) {
             if dct {
                 dcmcodec_jpeg::decode_frame_into(f, &info, &Default::default(), dst).unwrap();
+            } else if j2k {
+                ours_ok &=
+                    dcmcodec_j2k::decode_frame_into(f, &info, &Default::default(), dst).is_ok();
             } else if jpegls {
                 dcmcodec_jpegls::decode_frame_into(f, &info, &Default::default(), dst).unwrap();
             } else if jpeg {
@@ -82,7 +97,11 @@ fn main() {
             }
         }
     });
-    println!("dcmcodec={t:.4}");
+    if ours_ok {
+        println!("dcmcodec={t:.4}");
+    } else {
+        println!("dcmcodec=error");
+    }
 
     // dicom-rs (dicom-transfer-syntax-registry's decoder for this syntax)
     let ts = TransferSyntaxRegistry
@@ -137,7 +156,12 @@ fn main() {
         println!("dicom-rs={t:.4}");
         println!("dicom-rs-maxdiff={diff}");
     } else if supported {
-        assert!(theirs == ours, "dicom-rs and dcmcodec outputs differ");
+        if let Some(out) = args.get(3) {
+            std::fs::write(out, &theirs).expect("writable output path");
+        }
+        if !j2k {
+            assert!(theirs == ours, "dicom-rs and dcmcodec outputs differ");
+        }
         println!("dicom-rs={t:.4}");
     } else {
         println!("dicom-rs=unsupported");
