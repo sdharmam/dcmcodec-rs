@@ -132,6 +132,7 @@ name = "dcmcodec-bench"
 version = "0.1.0"
 dependencies = [
  "dcmcodec-core",
+ "dcmcodec-jpeg",
  "dcmcodec-jpegll",
  "dcmcodec-jpegls",
  "dcmcodec-rle",
@@ -146,6 +147,7 @@ name = "dcmcodec-cli"
 version = "0.1.0"
 dependencies = [
  "dcmcodec-core",
+ "dcmcodec-jpeg",
  "dcmcodec-jpegll",
  "dcmcodec-jpegls",
  "dcmcodec-rle",
@@ -158,6 +160,14 @@ dependencies = [
 [[package]]
 name = "dcmcodec-core"
 version = "0.1.0"
+
+[[package]]
+name = "dcmcodec-jpeg"
+version = "0.1.0"
+dependencies = [
+ "dcmcodec-core",
+ "sha2",
+]
 
 [[package]]
 name = "dcmcodec-jpegll"

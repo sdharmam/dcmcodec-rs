@@ -23,6 +23,7 @@ provide drop-in decoders where that class of bug cannot happen:
 | RLE Lossless | 1.2.840.10008.1.2.5 | ✅ decode + encode |
 | JPEG Lossless, Process 14 (all 7 predictors) | 1.2.840.10008.1.2.4.57 / .70 | ✅ decode + encode |
 | JPEG-LS, lossless and near-lossless (all interleave modes, LSE, HP colour transforms) | 1.2.840.10008.1.2.4.80 / .81 | ✅ decode + encode |
+| JPEG baseline and extended (8/12-bit DCT, Huffman; any whole-number subsampling) | 1.2.840.10008.1.2.4.50 / .51 | ✅ decode (bit-identical to libjpeg-turbo) |
 | HTJ2K | 1.2.840.10008.1.2.4.201–203 | planned |
 | JPEG 2000 | 1.2.840.10008.1.2.4.90 / .91 | planned |
 
@@ -34,12 +35,14 @@ crates/
   dcmcodec-rle    RLE Lossless decoder/encoder (no_std)
   dcmcodec-jpegll JPEG Lossless (Process 14) decoder/encoder (no_std)
   dcmcodec-jpegls JPEG-LS (T.87) decoder/encoder (no_std)
+  dcmcodec-jpeg   JPEG baseline/extended (T.81 sequential DCT) decoder (no_std)
   dcmcodec-cli    `dcmcodec` command-line tool (uses dicom-rs to read files)
   dcmcodec-bench  in-process timing against dicom-rs's decoders
 testdata/         RLE samples + pydicom-decoded reference output
 testdata/jpegll/  JPEG Lossless samples from 3 encoders + expected hashes
 testdata/jpegls/  JPEG-LS samples from 3+ encoders, T.87 conformance streams
-scripts/          regenerate reference output and JPEG Lossless / JPEG-LS test data
+testdata/jpeg/    JPEG baseline/extended samples from 3+ encoders + expected hashes
+scripts/          regenerate reference output and JPEG / JPEG-LS test data
 bench/            benchmarks vs DCMTK, GDCM, CharLS, libjpeg-turbo, libjpeg,
                   pylibjpeg-rle, dicom-rs and pydicom
 ```
@@ -67,11 +70,22 @@ The CLI picks the codec from the file's transfer syntax, and handles JPEG
 and JPEG-LS frames split across several fragments (with or without a Basic Offset
 Table).
 
+**Lossy JPEG colour.** DICOM stores lossy JPEG colour as YCbCr
+(`YBR_FULL_422` or `YBR_FULL`). `dcmcodec-jpeg` returns the components as
+stored, chroma upsampled to full resolution, by default (what DCMTK and
+GDCM return when not asked to convert); `ColorOutput::Rgb` (CLI: `--rgb`)
+converts YCbCr to RGB, following JFIF, the Adobe APP14 transform flag and
+the component ids as libjpeg does. Progressive, arithmetic-coded,
+hierarchical and lossless (SOF3) streams are refused with
+`UnsupportedProcess`.
+
 Each codec's `DecodeOptions` lets you choose:
 - `layout`: interleaved (default) or planar output;
 - `strict`: reject quirks most decoders tolerate. For RLE: a first segment
   not at byte 64, or runs that spill past a byte plane. For JPEG: a missing
-  EOI, data that runs out early, or out-of-sequence restart markers;
+  EOI, data that runs out early, or out-of-sequence restart markers (and,
+  for lossy JPEG, a 12-bit baseline frame or scan fields other than
+  `Ss = 0, Se = 63`);
 - `limits.max_frame_bytes`: largest frame to allocate (default 1 GiB).
 
 ## Testing
@@ -98,6 +112,15 @@ cargo test --workspace
   other independent decoder (DCMTK or libjpeg); the files where DCMTK,
   libjpeg or GDCM fail are listed in `testdata/jpegls/README.md`. The
   encoder reproduces the T.87 conformance streams bit for bit.
+- **Reference check, JPEG baseline/extended:** 49 files from DCMTK,
+  libjpeg-turbo's `cjpeg` and pydicom's samples (qualities 1–100, 8 and
+  12 bits, grayscale, YCbCr and RGB, sampling 4:4:4, 4:2:2, 4:2:0, 4:4:0,
+  4:1:1, 3×1, 4×2, 1×4, 2×4 and mixed, restart intervals, one scan per
+  component, 16-bit quantisation tables, odd sizes down to 3×3,
+  multi-frame, fragmented frames). All decode bit-identically to
+  libjpeg-turbo 3.2 (accurate integer IDCT, fancy upsampling), both as
+  stored components and as RGB. DCMTK and GDCM match it too, except on
+  4:4:0; `testdata/jpeg/README.md` explains every difference.
 - **Round trips:** RLE in every supported shape (8/16/32/64-bit, grayscale
   and RGB, both layouts, odd sizes). JPEG with every predictor, precisions
   2–16, grayscale and RGB, interleaved and per-component scans, and restart
@@ -111,10 +134,34 @@ cargo test --workspace
   JPEG-LS: malformed markers and LSE segments, out-of-range preset
   parameters, header mismatches, truncation at every byte, 12,000 mutated
   streams and 3,000 streams of random entropy-coded data (run in debug
-  builds, where arithmetic overflow would panic). All of
+  builds, where arithmetic overflow would panic). For lossy JPEG:
+  malformed SOF, DQT, DHT, SOS and DRI segments, bad sampling factors,
+  header mismatches, forged sizes, other processes, truncation at every
+  byte of 6 streams, 12,000 mutated streams and 1,800 streams of random
+  entropy-coded data. All of
   them return errors, with no panics or out-of-bounds access.
 
 ## Performance
+
+### JPEG baseline/extended
+
+On a single thread, dcmcodec was the fastest of six lossy JPEG decoders on
+all 8 files: 1.10–1.40× faster than libjpeg-turbo 3.2 (hand-written NEON)
+and 1.8–2.9× faster than DCMTK and GDCM, with output bit-identical to all
+three. The margin is largest on 12-bit images, where libjpeg-turbo has no
+SIMD code. Asked for RGB instead of the stored YCbCr, dcmcodec ties
+libjpeg-turbo on 4:2:2 and is 7% slower on 4:4:4: libjpeg-turbo's NEON
+colour conversion is the one part that safe, compiler-vectorised Rust has
+not matched.
+
+| Image | **dcmcodec** | libjpeg-turbo (C) | DCMTK (C++) | GDCM (C++) | dicom-rs |
+|---|---|---|---|---|---|
+| Fuji CR 1760², 8-bit | **1.65 ms** | 1.82 ms | 4.41 ms | 3.49 ms | 1.94 ms |
+| Philips CR 1841×1955, 12-bit | **11.6 ms** | 14.7 ms | 25.4 ms | 21.7 ms | unsupported |
+| GE ultrasound 640×480, 4:2:2 | **0.55 ms** | 0.74 ms | 1.77 ms | 1.61 ms | fails (off by 3) |
+| 100-slice CT 512², 12-bit | **80.5 ms** | 105.8 ms | 177.3 ms | 155.1 ms | unsupported |
+
+With 8 threads, the 100-slice CT decodes in 15.3 ms.
 
 ### JPEG-LS
 
@@ -175,6 +222,8 @@ With `--threads 8`, the 100-slice CT decodes in 3.5 ms.
 5. **WebAssembly package** (`wasm-bindgen`) as a drop-in for Cornerstone3D's
    codec loaders.
 6. **Python bindings** (PyO3) as a pydicom pixel-data plugin.
+7. **Lossy JPEG extras:** progressive and arithmetic-coded decoding, an
+   encoder, and closing the RGB-conversion gap to libjpeg-turbo's NEON.
 
 ## Licence
 

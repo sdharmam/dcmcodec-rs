@@ -1,6 +1,6 @@
 [package]
 name = "dcmcodec-bench"
-description = "Times dcmcodec against other Rust RLE decoders, in-process"
+description = "Times dcmcodec against other Rust decoders, in-process"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -12,6 +12,7 @@ dcmcodec-core.workspace = true
 dcmcodec-rle.workspace = true
 dcmcodec-jpegll.workspace = true
 dcmcodec-jpegls.workspace = true
+dcmcodec-jpeg.workspace = true
 dicom-object = "0.10"
 dicom-encoding = "0.10"
 dicom-dictionary-std = "0.10"

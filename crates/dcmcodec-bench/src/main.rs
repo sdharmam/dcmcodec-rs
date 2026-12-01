@@ -1,10 +1,13 @@
-//! In-process comparison of Rust decoders (RLE, JPEG Lossless, JPEG-LS) on the
-//! same file.
+//! In-process comparison of Rust decoders (RLE, JPEG Lossless, JPEG-LS, JPEG
+//! baseline/extended) on the same file.
 //!
 //!   dcmcodec-bench <file.dcm> <iterations>
 //!
 //! Both decoders get the same in-memory frames and reuse their output
-//! buffers, and both outputs must be identical. Prints one `name=ms` line per
+//! buffers, and both outputs must be identical. For lossy JPEG, where
+//! decoders legitimately differ by rounding, the largest absolute difference
+//! from dcmcodec's output (stored components or RGB, whichever is closer) is
+//! printed instead (`dicom-rs-maxdiff=N`). Prints one `name=ms` line per
 //! decoder (median over the iterations, after a warm-up).
 //!
 //! Assumes one fragment per frame (true for every benchmark file).
@@ -49,6 +52,8 @@ fn main() {
         .trim_end_matches(['\0', ' '])
         .to_string();
     let jpeg = uid != dcmcodec_rle::TRANSFER_SYNTAX_UID;
+    let dct = uid == dcmcodec_jpeg::TRANSFER_SYNTAX_UID_BASELINE
+        || uid == dcmcodec_jpeg::TRANSFER_SYNTAX_UID_EXTENDED;
     let jpegls = uid == dcmcodec_jpegls::TRANSFER_SYNTAX_UID_LOSSLESS
         || uid == dcmcodec_jpegls::TRANSFER_SYNTAX_UID_NEAR_LOSSLESS;
     let fragments = obj
@@ -66,7 +71,9 @@ fn main() {
     let mut ours = vec![0u8; frame_size * fragments.len()];
     let t = median_ms(iterations, || {
         for (f, dst) in fragments.iter().zip(ours.chunks_exact_mut(frame_size)) {
-            if jpegls {
+            if dct {
+                dcmcodec_jpeg::decode_frame_into(f, &info, &Default::default(), dst).unwrap();
+            } else if jpegls {
                 dcmcodec_jpegls::decode_frame_into(f, &info, &Default::default(), dst).unwrap();
             } else if jpeg {
                 dcmcodec_jpegll::decode_frame_into(f, &info, &Default::default(), dst).unwrap();
@@ -93,7 +100,43 @@ fn main() {
             }
         }
     });
-    if supported {
+    if supported && dct {
+        let rgb_options = dcmcodec_jpeg::DecodeOptions {
+            color: dcmcodec_jpeg::ColorOutput::Rgb,
+            ..Default::default()
+        };
+        let mut rgb = vec![0u8; ours.len()];
+        for (f, dst) in fragments.iter().zip(rgb.chunks_exact_mut(frame_size)) {
+            dcmcodec_jpeg::decode_frame_into(f, &info, &rgb_options, dst).unwrap();
+        }
+        let max_diff = |a: &[u8], b: &[u8]| -> u32 {
+            if a.len() != b.len() {
+                return u32::MAX;
+            }
+            if info.bits_allocated == 8 {
+                a.iter()
+                    .zip(b)
+                    .map(|(&x, &y)| x.abs_diff(y) as u32)
+                    .max()
+                    .unwrap_or(0)
+            } else {
+                a.chunks_exact(2)
+                    .zip(b.chunks_exact(2))
+                    .map(|(x, y)| {
+                        let (x, y) = (
+                            u16::from_le_bytes([x[0], x[1]]),
+                            u16::from_le_bytes([y[0], y[1]]),
+                        );
+                        x.abs_diff(y) as u32
+                    })
+                    .max()
+                    .unwrap_or(0)
+            }
+        };
+        let diff = max_diff(&theirs, &ours).min(max_diff(&theirs, &rgb));
+        println!("dicom-rs={t:.4}");
+        println!("dicom-rs-maxdiff={diff}");
+    } else if supported {
         assert!(theirs == ours, "dicom-rs and dcmcodec outputs differ");
         println!("dicom-rs={t:.4}");
     } else {

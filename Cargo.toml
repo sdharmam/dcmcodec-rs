@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/dcmcodec-core", "crates/dcmcodec-rle", "crates/dcmcodec-jpegll", "crates/dcmcodec-jpegls", "crates/dcmcodec-cli", "crates/dcmcodec-bench"]
+members = ["crates/dcmcodec-core", "crates/dcmcodec-rle", "crates/dcmcodec-jpegll", "crates/dcmcodec-jpegls", "crates/dcmcodec-jpeg", "crates/dcmcodec-cli", "crates/dcmcodec-bench"]
 
 [workspace.package]
 version = "0.1.0"
@@ -13,6 +13,7 @@ dcmcodec-core = { path = "crates/dcmcodec-core" }
 dcmcodec-rle = { path = "crates/dcmcodec-rle" }
 dcmcodec-jpegll = { path = "crates/dcmcodec-jpegll" }
 dcmcodec-jpegls = { path = "crates/dcmcodec-jpegls" }
+dcmcodec-jpeg = { path = "crates/dcmcodec-jpeg" }
 
 [profile.release]
 codegen-units = 1

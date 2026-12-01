@@ -1,0 +1,13 @@
+[package]
+name = "dcmcodec-jpeg"
+description = "Memory-safe DICOM JPEG baseline and extended (DCT, Huffman) decoder"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+dcmcodec-core.workspace = true
+
+[dev-dependencies]
+sha2 = "0.10"

@@ -11,3 +11,7 @@ used as an independent oracle. Regenerate with:
 
 JPEG-LS samples, their sources, and how their expected output was agreed
 by independent decoders, are described in `jpegls/README.md`.
+
+JPEG baseline/extended samples, the pass criterion (bit-identical to
+libjpeg-turbo) and how other decoders compare, are described in
+`jpeg/README.md`.

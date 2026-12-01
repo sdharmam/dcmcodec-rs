@@ -1,11 +1,150 @@
 # Benchmarks
 
+- [JPEG baseline/extended](#jpeg-baselineextended): dcmcodec was fastest
+  of 6 decoders on all 8 files, 1.10–1.40× faster than libjpeg-turbo 3.2
+  (with NEON) on one thread, with bit-identical output. When asked for RGB,
+  it ties libjpeg-turbo on 4:2:2 and is 7% slower on 4:4:4.
 - [JPEG-LS](#jpeg-ls): dcmcodec was fastest of 6 decoders on 7 of 8 files,
   1.17–1.9× faster than CharLS 2.4.5, and tied with CharLS on the eighth.
 - [JPEG Lossless](#jpeg-lossless-process-14): dcmcodec was fastest of 6
   decoders on all 6 files, 1.1–1.7× faster than libjpeg-turbo on one thread.
 - [RLE Lossless](#rle-lossless): dcmcodec was fastest of 6 decoders on 8 of
   9 files.
+
+# JPEG baseline/extended
+
+Measured 2026-12-01 on an Apple M3 Pro, release builds, one run of every
+decoder per file, file by file. The load average was 4.8 at the start and
+3.9 at the end.
+
+**Files:** the real WG-04 clinical images (Philips MR and CR, Fuji CR, GE
+ultrasound) and the synthetic 100-slice CT, encoded by DCMTK's `dcmcjpeg`:
+12-bit extended (`...4.51`) for the MR, the CRs and the CT (DCMTK scales
+data with more than 12 bits stored to 12 bits), 8-bit baseline
+(`...4.50`) for the MR and the Fuji CR, and the RGB ultrasound as baseline
+YCbCr 4:2:2 (DCMTK's default) and 4:4:4. Default quality (90). Built by
+`make_jpeg_data.sh`.
+
+**Decoders:**
+
+| Decoder | Language | How it was called |
+|---|---|---|
+| **dcmcodec** | Rust | `dcmcodec bench` (stored components) and `dcmcodec bench --rgb` |
+| libjpeg-turbo 3.2.1 (Homebrew), NEON | C | Native harness `turbo_dct_bench.c` (libjpeg API, `JDCT_ISLOW`, fancy upsampling), raw JPEG frames in memory; stored components and RGB |
+| DCMTK 3.6.9 (IJG 6b inside) | C++ | Native harness `dcmtk_bench.cpp`, `chooseRepresentation`; converts YCbCr to RGB (its default) |
+| GDCM 3.2.6 (IJG 6b inside) | C++ | Python binding: fresh read + decode, minus the same for the uncompressed file |
+| libjpeg 9 (Thomas Richter's, pylibjpeg-libjpeg 2.5) | C++ | Once per frame from Python |
+| dicom-rs 0.10 (`jpeg-decoder` 0.3) | Rust | In-process from Rust (`dcmcodec-bench`); converts to RGB; no 12-bit support |
+
+**Same rules for all of them:** the file is already in memory, only the
+decode is timed, and the median of 15 runs after a warm-up is reported.
+
+**Pass criterion.** Lossy decoders legitimately differ by rounding. A
+decoder's time only counts if every sample is within 1 of libjpeg-turbo's
+(compared in the decoder's own colour space: stored components, or RGB for
+DCMTK and dicom-rs). dcmcodec, DCMTK and GDCM were bit-identical to
+libjpeg-turbo on every file. libjpeg 9 was within 1 except on the 12-bit
+Fuji CR (off by 2) and the 4:2:2 ultrasound (off by 16); dicom-rs was
+within 1 on 8-bit grayscale and off by 3 on colour. Times in brackets
+failed the criterion.
+
+## Results: median decode time, one thread
+
+| File | **dcmcodec** | libjpeg-turbo 3.2 (C, NEON) | DCMTK (C++) | GDCM (C++) | dicom-rs (Rust) | libjpeg 9 (C++) |
+|---|---|---|---|---|---|---|
+| Philips MR 1024², 8-bit baseline | **1.27 ms** | 1.40 ms | 3.42 ms | 2.83 ms | 2.66 ms | 6.01 ms |
+| Philips MR 1024², 12-bit | **3.00 ms** | 3.94 ms | 6.48 ms | 6.05 ms | unsupported | 11.6 ms |
+| Philips CR 1841×1955, 12-bit | **11.6 ms** | 14.7 ms | 25.4 ms | 21.7 ms | unsupported | 40.4 ms |
+| Fuji CR 1760², 8-bit baseline | **1.65 ms** | 1.82 ms | 4.41 ms | 3.49 ms | 1.94 ms | 10.8 ms |
+| Fuji CR 1760², 12-bit | **5.23 ms** | 7.31 ms | 11.8 ms | 9.57 ms | unsupported | (21.8 ms) |
+| GE ultrasound 640×480, 4:2:2 | **0.55 ms** | 0.74 ms | 1.77 ms → RGB | 1.61 ms | (2.10 ms) | (3.52 ms) |
+| GE ultrasound 640×480, 4:4:4 | **0.62 ms** | 0.82 ms | 1.80 ms → RGB | 1.82 ms | (2.05 ms) | 3.75 ms |
+| 100-slice CT 512², 12-bit | **80.5 ms** | 105.8 ms | 177.3 ms | 155.1 ms | unsupported | 290.8 ms |
+| *dcmcodec vs libjpeg-turbo* | | *1.10–1.40× faster* | | | | |
+
+With 8 threads (frame-level), the 100-slice CT decodes in **15.3 ms**,
+6.9× faster than libjpeg-turbo on one thread.
+
+**Converting to RGB** (the ultrasound files):
+
+| File | **dcmcodec `--rgb`** | libjpeg-turbo → RGB | DCMTK → RGB |
+|---|---|---|---|
+| GE ultrasound, 4:2:2 | 0.66 ms | 0.66 ms | 1.77 ms |
+| GE ultrasound, 4:4:4 | 0.78 ms | **0.73 ms** | 1.80 ms |
+
+## Where it wins and where it doesn't
+
+- **12-bit: 1.27–1.40×.** libjpeg-turbo has no SIMD code for 12-bit data,
+  so it runs its scalar C IDCT; dcmcodec's IDCT is written over eight lanes
+  and the compiler vectorises it, and its Huffman decoder reads a code
+  *and* its extra bits in one table lookup.
+- **8-bit grayscale: 1.10×.** Here libjpeg-turbo runs hand-written NEON
+  (IDCT, sample conversion). dcmcodec's smaller margin comes from the
+  Huffman decoder and from its IDCT shortcuts, which are exact: a DC-only
+  block is a single shift, and a block whose coefficients all sit in the
+  top-left 4×4 corner skips half the multiplies.
+- **Colour, stored components: 1.31–1.35×.** libjpeg-turbo's "no colour
+  conversion" path is plain C (`null_convert`); its RGB path is NEON. That
+  is why libjpeg-turbo is faster when asked for RGB than for the stored
+  components.
+- **Colour, RGB: a tie on 4:2:2, 7% slower on 4:4:4.** This is the one
+  place hand-written NEON still wins: libjpeg-turbo's colour conversion and
+  interleaving are NEON, dcmcodec's are compiler-vectorised safe Rust.
+
+## How it got there
+
+| Version | Fuji CR 8-bit | US 4:2:2 | US 4:2:2 → RGB |
+|---|---|---|---|
+| First correct version (bit-identical from the start) | 2.40 ms | 1.07 ms | not measured |
+| + output loops the compiler can vectorise (`chunks_exact`, no per-sample closures) | 1.60 ms | 0.74 ms | 1.12 ms |
+| + upsampling over `windows(3)` into a buffer wide enough for whole rows | — | 0.55 ms | 1.03 ms |
+| + colour conversion in its own non-inlined function (it vectorises there) | — | — | 0.66 ms |
+| (tried: IDCT as whole-array operations, and a row-major store. 1.3–1.7× slower, reverted.) | 2.77 ms | | |
+| (tried: moving the row helpers out of line. 5% slower, reverted.) | | 0.57 ms | |
+
+Optimisations already in the first version: a 64-bit bit buffer refilled
+8 bytes at a time when no `0xFF` is in sight, kept in a local copy (the
+reader is `Copy`) during each block and handed by value to the slow path;
+a combined 10-bit Huffman lookup giving run, size and the sign-extended
+value at once; end-of-block and ZRL folded into the same "skip `run`,
+write, advance" step as every other coefficient (no branch on the symbol
+kind); dequantisation fused into coefficient decoding; and the IDCT
+shortcuts above.
+
+## What we can and can't claim
+
+**Can claim:** among dcmcodec, libjpeg-turbo, DCMTK, GDCM, dicom-rs and
+libjpeg 9, dcmcodec is the fastest single-threaded decoder of DICOM JPEG
+baseline and extended images on these real clinical images, returning the
+stored components (what DICOM viewers and pipelines usually want), with
+output bit-identical to libjpeg-turbo, no `unsafe`, and hostile input
+rejected instead of crashing.
+
+**Can't claim (yet):**
+- **RGB output in general:** a tie on 4:2:2, slower on 4:4:4.
+- **Other machines:** only an Apple M3 Pro was tested. On x86 libjpeg-turbo
+  uses AVX2, which may change the 8-bit results.
+- **Other content:** only quality 90. At lower quality more blocks are
+  DC-only or sparse, which favours dcmcodec's shortcuts, but this was not
+  measured.
+- **Progressive JPEG** (`...4.55`, retired from DICOM) and arithmetic
+  coding are not supported.
+
+## Reproduce
+
+```bash
+brew install dcmtk jpeg-turbo
+python3 -m venv /tmp/jpeg-venv
+/tmp/jpeg-venv/bin/pip install pydicom numpy python-gdcm pylibjpeg pylibjpeg-libjpeg pylibjpeg-rle
+cargo build --release
+/tmp/jpeg-venv/bin/python -I bench/make_bench_data.py bench/data   # the synthetic CT
+PYTHON=/tmp/jpeg-venv/bin/python sh bench/make_jpeg_data.sh
+clang -O3 bench/turbo_dct_bench.c -o bench/build/turbo_dct_bench \
+  -I/opt/homebrew/opt/jpeg-turbo/include -L/opt/homebrew/opt/jpeg-turbo/lib -ljpeg
+clang++ -std=c++17 -O3 -DNDEBUG bench/dcmtk_bench.cpp -o bench/build/dcmtk_bench -I/opt/homebrew/include \
+  -L/opt/homebrew/lib -ldcmjpls -ldcmtkcharls -ldcmjpeg -lijg8 -lijg12 -lijg16 -ldcmimgle -ldcmdata -loflog -lofstd -lz
+/tmp/jpeg-venv/bin/python -I bench/compare_jpeg.py bench/data/jpeg/*.dcm
+```
 
 # JPEG-LS
 
